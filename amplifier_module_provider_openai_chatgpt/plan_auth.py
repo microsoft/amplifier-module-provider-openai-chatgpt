@@ -705,9 +705,20 @@ async def logout(token_file_path: str) -> dict[str, bool]:
 
 
 async def import_credentials(
-    source_file: str, *, token_file_path: str, host_file_path: str | None = None
+    source_file: str,
+    *,
+    token_file_path: str,
+    host_file_path: str | None = None,
+    verify_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Import an SSH-transferred record, preserving the destination host identity."""
+    """Import a transferred record, preserving the destination host identity.
+
+    Untrusted enrollment uses verify_refresh: one refresh proves token authority
+    against a freshly signed identity and provider-returned consent. The caller
+    must durably own this exchange before calling and reconcile an unknown result;
+    it must never retry a possibly consumed refresh credential automatically.
+    Existing destination credentials are unchanged until verification succeeds.
+    """
     path = _path(token_file_path)
     record = _read(_path(source_file))
     _assert_mode(record)
@@ -729,6 +740,55 @@ async def import_credentials(
             raise PlanAuthError(
                 "Choose a separate destination for this ChatGPT registration.",
                 code="identity_mismatch",
+            )
+        if verify_refresh:
+            if (
+                record.get("issuer") != ISSUER
+                or not isinstance(record.get("client_id"), str)
+                or record["client_id"] in ("", DYNAMIC_CLIENT)
+                or not isinstance(record.get("refresh_token"), str)
+                or not record["refresh_token"]
+            ):
+                raise PlanAuthError(
+                    "A renewable ChatGPT plan registration is required.",
+                    code="invalid_record",
+                )
+            if PLAN_SCOPE not in record.get("scopes", []):
+                raise PlanAuthError(
+                    "ChatGPT plan usage consent is required.",
+                    code="plan_permission_required",
+                )
+            data = await _token_request(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": record["client_id"],
+                    "refresh_token": record["refresh_token"],
+                    "resource": RESOURCE,
+                }
+            )
+            # Neither supplied access/expiry/scope metadata nor a previous ID
+            # token can establish the newly issued token's account or consent.
+            fresh_claims = await _verify_identity(
+                data.get("id_token"), record["client_id"], None
+            )
+            if fresh_claims["sub"] != claims["sub"]:
+                raise PlanAuthError(
+                    "Transferred credentials belong to a different ChatGPT account.",
+                    code="identity_mismatch",
+                )
+            if (
+                not isinstance(data.get("scope"), str)
+                or PLAN_SCOPE not in data["scope"].split()
+            ):
+                raise PlanAuthError(
+                    "ChatGPT did not confirm plan usage consent.",
+                    code="plan_permission_required",
+                )
+            record = _credentials(
+                data,
+                {"client_id": record["client_id"], "ext_agent_host_id": host},
+                fresh_claims,
+                record,
             )
         _write(path, {**record, "ext_agent_host_id": host})
     return auth_status(str(path))

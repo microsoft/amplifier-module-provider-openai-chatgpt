@@ -513,3 +513,65 @@ async def test_cancelled_staged_login_leaves_cleanup_to_host_without_revocation(
     assert source.read_bytes() == before[0]
     assert registration.read_bytes() == before[1]
     assert host.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [None, "identity", "scope", "missing_identity", "transport"]
+)
+async def test_verified_import_checks_fresh_authority_and_preserves_destination(
+    tmp_path, monkeypatch, failure
+):
+    source, dest, host_file = (
+        tmp_path / name for name in ("source.json", "dest.json", "host.json")
+    )
+    auth._write(source, record(access_token="untrusted-access", expires_at=10**12))
+    auth._write(dest, record(access_token="existing-access"))
+    before = dest.read_bytes()
+    host = await auth.host_id(str(host_file))
+
+    async def identity(token, client, nonce, **kwargs):
+        if not token:
+            raise auth.PlanAuthError("Missing identity", code="invalid_identity")
+        return {
+            "sub": "other" if token == "new-id" and failure == "identity" else "user-1"
+        }
+
+    async def exchange(data):
+        assert data["refresh_token"] == "refresh-secret"
+        assert data["resource"] == auth.RESOURCE
+        if failure == "transport":
+            raise auth.PlanAuthError("unknown", code="temporarily_unavailable")
+        return token_response(
+            scope="openid" if failure == "scope" else auth.PLAN_SCOPE,
+            id_token=None if failure == "missing_identity" else "new-id",
+        )
+
+    monkeypatch.setattr(auth, "_verify_identity", identity)
+    monkeypatch.setattr(auth, "_token_request", exchange)
+    if failure:
+        with pytest.raises(auth.PlanAuthError):
+            await auth.import_credentials(
+                str(source),
+                token_file_path=str(dest),
+                host_file_path=str(host_file),
+                verify_refresh=True,
+            )
+        assert dest.read_bytes() == before
+    else:
+        result = await auth.import_credentials(
+            str(source),
+            token_file_path=str(dest),
+            host_file_path=str(host_file),
+            verify_refresh=True,
+        )
+        saved = json.loads(dest.read_text())
+        assert saved["access_token"] == "new-access"
+        assert saved["refresh_token"] == "rotated-refresh"
+        assert saved["ext_agent_host_id"] == host
+        assert saved["expires_at"] < time.time() + 3700
+        assert result["subject"] == "user-1"
+        assert all(
+            secret not in json.dumps(result)
+            for secret in ("new-access", "rotated-refresh", "new-id")
+        )

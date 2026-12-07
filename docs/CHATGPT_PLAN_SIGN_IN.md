@@ -222,3 +222,20 @@ steps; mocked tests do not establish account eligibility or plan availability.
 - [Errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)
 - [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 - [Additional tool input items](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input)
+
+### Verifying an untrusted import
+
+Hosts accepting an untrusted transferred record can pass `verify_refresh=True` to
+`import_credentials`. Before replacing the destination file, this performs one
+provider refresh and requires a freshly signed ID token for the same subject and
+issued client registration, plus explicit provider-returned Plan consent. Supplied
+access tokens, expiry and scope assertions do not establish token authority. A
+refresh response without fresh identity or consent is rejected. The destination
+host ID is retained, and existing credentials survive a failed candidate.
+
+The caller must persist exchange ownership before invoking this option. A failed
+or lost response can have consumed the rotating credential; inspect the caller's
+original operation and never automatically replay it. After successful handoff,
+only the destination refreshes this session. This option does not prove inference
+eligibility or provider permission for a particular hosted offering. The default
+secure-transfer import behavior remains compatible.
