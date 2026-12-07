@@ -19,6 +19,7 @@ import time
 import uuid
 import webbrowser
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -794,12 +795,83 @@ async def import_credentials(
     return auth_status(str(path))
 
 
+async def connect(
+    *,
+    token_file_path: str,
+    source_file_path: str = DEFAULT_TOKEN_FILE,
+    host_file_path: str | None = None,
+    app_name: str = DEFAULT_APP_NAME,
+    open_browser: bool = False,
+    request_plan_permission: bool = False,
+) -> dict[str, Any]:
+    """Stage an existing local Plan session, or sign in when none is usable.
+
+    Moving an existing session removes its local tokens without revocation under
+    the same lock used by inference/refresh. The destination is private recovery
+    material, never a second inference profile. Its owner must transfer it once,
+    reconcile uncertain results, and leave refresh verification to the service.
+    """
+    path, source = _path(token_file_path), _path(source_file_path)
+    if source == path or source.is_symlink():
+        raise PlanAuthError(
+            "Separate regular source and destination files are required.",
+            code="invalid_record",
+        )
+    async with AsyncExitStack() as locks:
+        for selected in sorted((source, path)):
+            await locks.enter_async_context(_Locked(selected))
+        record, candidate = _read(source), _read(path)
+        _assert_mode(record)
+        _assert_mode(candidate)
+        if any(
+            candidate.get(key) for key in ("access_token", "refresh_token", "id_token")
+        ):
+            raise PlanAuthError(
+                "The transfer destination already contains credentials; inspect the original operation.",
+                code="invalid_record",
+            )
+        same_registration = not candidate or (
+            candidate.get("client_id"),
+            candidate.get("subject"),
+        ) == (record.get("client_id"), record.get("subject"))
+        if (
+            auth_status(str(source))["plan_enabled"]
+            and record.get("refresh_token")
+            and record.get("id_token")
+            and same_registration
+        ):
+            claims = await _verify_identity(
+                record["id_token"], record["client_id"], None, allow_expired=True
+            )
+            if claims["sub"] != record["subject"] or record.get("issuer") != ISSUER:
+                raise PlanAuthError(
+                    "The local Plan identity does not match its registration.",
+                    code="identity_mismatch",
+                )
+            # Write recoverable material first. No caller may upload it until
+            # this helper has also removed the source tokens and returned.
+            _write(path, record)
+            _write(source, _without_tokens(record))
+            return {
+                **auth_status(str(path)),
+                "credential_source": "existing_local_plan",
+            }
+    await login(
+        token_file_path=str(path),
+        host_file_path=host_file_path,
+        app_name=app_name,
+        open_browser=open_browser,
+        request_plan_permission=request_plan_permission,
+    )
+    return {**auth_status(str(path)), "credential_source": "new_local_sign_in"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ChatGPT plan sign-in (public Responses API)"
     )
     parser.add_argument(
-        "action", choices=["login", "status", "logout", "import", "host-id"]
+        "action", choices=["login", "connect", "status", "logout", "import", "host-id"]
     )
     parser.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
     parser.add_argument("--host-file")
@@ -809,6 +881,15 @@ def main() -> None:
     args = parser.parse_args()
 
     async def run():
+        if args.action == "connect":
+            return await connect(
+                token_file_path=args.token_file,
+                source_file_path=args.source_file or DEFAULT_TOKEN_FILE,
+                host_file_path=args.host_file,
+                app_name=args.app_name,
+                open_browser=True,
+                request_plan_permission=args.enable_plan,
+            )
         if args.action == "login":
             await login(
                 token_file_path=args.token_file,

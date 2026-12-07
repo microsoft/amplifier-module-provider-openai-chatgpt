@@ -239,3 +239,23 @@ original operation and never automatically replay it. After successful handoff,
 only the destination refreshes this session. This option does not prove inference
 eligibility or provider permission for a particular hosted offering. The default
 secure-transfer import behavior remains compatible.
+
+### Reuse a local Plan session for a service connection
+
+`amplifier-chatgpt-auth connect --enable-plan --token-file PRIVATE_TRANSFER_FILE`
+checks the default local Plan record, or `--source-file EXPLICIT_PLAN_FILE`. It
+verifies the signed account identity and recorded Plan consent without refreshing
+locally. A matching renewable session moves into the private transfer file under
+the same lock used by local inference/refresh. The source retains its registration
+and host identity, with its tokens removed without revocation. Local inference
+then requires a separate sign-in. The destination service performs the fresh
+authority check during protected import and owns subsequent renewal.
+
+If no usable matching local session exists, `connect` opens normal provider-owned
+Plan sign-in into the private file. An existing destination registration constrains
+the account/workspace used on reconnect. Invalid signed identity or Codex mode is
+refused, not silently replaced by a different mode. The caller must prepare and
+persist its service operation before calling, upload only after successful return,
+and reconcile the same operation after interruption. Never use the transfer file
+for local inference, refresh or logout. `await connect(...)` exposes the same
+behavior to library callers. This does not prove real inference entitlement.

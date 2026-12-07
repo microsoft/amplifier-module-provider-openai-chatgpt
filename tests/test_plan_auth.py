@@ -45,6 +45,103 @@ def token_response(**overrides):
     }
 
 
+@pytest.mark.asyncio
+async def test_connect_moves_latest_local_session_without_login_or_refresh(
+    tmp_path, monkeypatch
+):
+    source, target = tmp_path / "local.json", tmp_path / "transfer.json"
+    auth._write(source, record(expires_at=0))
+    verify = AsyncMock(return_value={"sub": "user-1"})
+    login, exchange = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(auth, "_verify_identity", verify)
+    monkeypatch.setattr(auth, "login", login)
+    monkeypatch.setattr(auth, "_token_request", exchange)
+    async with auth._Locked(source):
+        task = asyncio.create_task(
+            auth.connect(token_file_path=str(target), source_file_path=str(source))
+        )
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        auth._write(
+            source, record(refresh_token="latest-rotated-local-token", expires_at=0)
+        )
+    result = await task
+    assert result["credential_source"] == "existing_local_plan"
+    assert result["plan_enabled"]
+    assert auth._read(target)["refresh_token"] == "latest-rotated-local-token"
+    assert auth._read(source) == auth._without_tokens(record(expires_at=0))
+    assert os.stat(target).st_mode & 0o777 == 0o600
+    assert not auth.auth_status(str(source))["authenticated"]
+    with pytest.raises(auth.PlanAuthError, match="Continue with ChatGPT"):
+        await auth.ensure_tokens(str(source))
+    assert await auth.logout(str(source)) == {"revocation_confirmed": True}
+    login.assert_not_called()
+    exchange.assert_not_called()
+    verify.assert_awaited_once_with(
+        "id-secret", "oaiapp_test", None, allow_expired=True
+    )
+    assert all(
+        secret not in json.dumps(result)
+        for secret in ("access-secret", "latest-rotated-local-token", "id-secret")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["missing", "no_consent", "other_registration"])
+async def test_connect_signs_in_if_no_usable_matching_local_plan(
+    tmp_path, monkeypatch, state
+):
+    source, target = tmp_path / "local.json", tmp_path / "transfer.json"
+    if state != "missing":
+        auth._write(
+            source, record(scopes=[] if state == "no_consent" else [auth.PLAN_SCOPE])
+        )
+    if state == "other_registration":
+        auth._write(
+            target,
+            {
+                "auth_mode": auth.MODE,
+                "client_id": "other-client",
+                "subject": "other-user",
+            },
+        )
+    before = source.read_bytes() if source.exists() else None
+    login = AsyncMock()
+    monkeypatch.setattr(auth, "login", login)
+    result = await auth.connect(
+        token_file_path=str(target),
+        source_file_path=str(source),
+        request_plan_permission=True,
+    )
+    assert result["credential_source"] == "new_local_sign_in"
+    assert (source.read_bytes() if source.exists() else None) == before
+    assert login.await_args.kwargs["request_plan_permission"] is True
+    assert login.await_args.kwargs["token_file_path"] == str(target)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["identity", "codex", "occupied"])
+async def test_connect_refuses_invalid_identity_mode_and_used_destination(
+    tmp_path, monkeypatch, state
+):
+    source, target = tmp_path / "local.json", tmp_path / "transfer.json"
+    auth._write(
+        source, record(auth_mode="chatgpt_codex" if state == "codex" else auth.MODE)
+    )
+    if state == "occupied":
+        auth._write(target, record())
+    before = source.read_bytes()
+    monkeypatch.setattr(
+        auth, "_verify_identity", AsyncMock(return_value={"sub": "different-user"})
+    )
+    login = AsyncMock()
+    monkeypatch.setattr(auth, "login", login)
+    with pytest.raises(auth.PlanAuthError):
+        await auth.connect(token_file_path=str(target), source_file_path=str(source))
+    assert source.read_bytes() == before
+    login.assert_not_called()
+
+
 async def callback_from_url(url, **overrides):
     query = parse_qs(urlsplit(url).query)
     params = {
