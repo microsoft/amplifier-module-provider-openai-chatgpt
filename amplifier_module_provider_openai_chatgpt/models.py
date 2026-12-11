@@ -261,6 +261,26 @@ def _validated_catalog_entries(
 # ---------------------------------------------------------------------------
 
 
+def reasoning_efforts(entry: dict[str, Any]) -> list[str]:
+    """Account-reported fixed efforts the adapter can expose as request choices.
+
+    Codex publishes objects with an ``effort`` key; older catalogs use strings.
+    Do not turn orchestration modes (ultra/persistent) into fixed-effort choices:
+    this adapter has no automatic delegation or persistent execution contract.
+    Missing/unknown metadata is not replaced by a public API model registry.
+    """
+    levels = entry.get("supported_reasoning_levels")
+    if not isinstance(levels, list):
+        return []
+    fixed = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    result: list[str] = []
+    for level in levels:
+        effort = level.get("effort") if isinstance(level, dict) else level
+        if isinstance(effort, str) and effort in fixed and effort not in result:
+            result.append(effort)
+    return result
+
+
 def to_model_infos(
     entries: list[dict[str, Any]], *,
     include_speed_variants: bool = True, strict: bool = False,
@@ -318,13 +338,20 @@ def to_model_infos(
             vision = isinstance(modalities, list) and "image" in modalities
         else:
             vision = slug in image_models
+        efforts = reasoning_efforts(entry)
+        capabilities = (["vision"] if vision else []) + (["reasoning"] if efforts else [])
+        defaults: dict[str, Any] = {}
+        default_effort = entry.get("default_reasoning_level")
+        if isinstance(default_effort, str) and default_effort in efforts:
+            defaults["reasoning_effort"] = default_effort
         result.append(
             ModelInfo(
                 id=slug,
                 display_name=display_name,
-                capabilities=["vision"] if vision else [],
+                capabilities=list(capabilities),
                 context_window=context_window,
                 max_output_tokens=max_output_tokens,
+                defaults=dict(defaults),
             )
         )
 
@@ -335,9 +362,10 @@ def to_model_infos(
                 ModelInfo(
                     id=f"{slug}-fast",
                     display_name=f"{display_name} (fast)",
-                    capabilities=["vision"] if vision else [],
+                    capabilities=list(capabilities),
                     context_window=context_window,
                     max_output_tokens=max_output_tokens,
+                    defaults=dict(defaults),
                 )
             )
 

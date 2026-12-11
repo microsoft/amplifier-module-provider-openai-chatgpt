@@ -65,6 +65,7 @@ from .models import (
     MODELS_CLIENT_VERSION,
     fetch_models,
     is_variant_model_id,
+    reasoning_efforts,
     to_model_infos,
 )
 from .oauth import (
@@ -347,12 +348,12 @@ def _validate_gpt_5_5_pro_effort(model_id: str, reasoning_param: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# GPT-6.2 final request restrictions
+# Known reasoning-model final request restrictions
 # ---------------------------------------------------------------------------
 
 
-def _validate_gpt_6_2_payload(payload: dict[str, Any]) -> None:
-    """Check known 6.2 restrictions after the extra-parameter escape hatch.
+def _validate_reasoning_model_payload(payload: dict[str, Any]) -> None:
+    """Check known restrictions after the extra-parameter escape hatch.
 
     This is not an effort allowlist: account metadata/backend remain the source
     for supported levels. Config's legacy "none" omission sentinel is already
@@ -361,6 +362,7 @@ def _validate_gpt_6_2_payload(payload: dict[str, Any]) -> None:
     if payload.get("model") not in {
         "gpt-6.2-astra", "gpt-6.2-sol",
         "gpt-6.2-astra-fast", "gpt-6.2-sol-fast",
+        "gpt-6.3-astra", "gpt-6.3-astra-fast",
     }:
         return
 
@@ -379,6 +381,11 @@ def _validate_gpt_6_2_payload(payload: dict[str, Any]) -> None:
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else reasoning
     if effort == "none":
         unsupported("reasoning.effort=none")
+    # Preserve the established subscription pass-through for other efforts.
+    # Do not copy 6.2's sampling policy to a new subscription model without
+    # evidence about that route.
+    if payload["model"] in {"gpt-6.3-astra", "gpt-6.3-astra-fast"}:
+        return
     for param in ("temperature", "top_p", "top_logprobs", "logprobs"):
         if param in payload:
             unsupported(param)
@@ -525,6 +532,7 @@ class ChatGPTProvider:
             default=DEFAULT_CACHE_TTL_SECONDS,
         )
         self._media_catalog: tuple[float, tuple, dict[str, bool]] | None = None
+        self._reasoning_catalog: tuple[float, tuple, dict[str, tuple[str, ...]]] | None = None
         self._models_cache: tuple[float, list[ModelInfo]] | None = None
         self._models_lock = asyncio.Lock()
 
@@ -701,6 +709,7 @@ class ChatGPTProvider:
             "default_filters": self._model_filters.as_dict(),
             "unfiltered": {},
             "override": "replace",
+            "request_reasoning_efforts": self._observed_reasoning_efforts(),
         }
 
     async def list_models(
@@ -720,8 +729,12 @@ class ChatGPTProvider:
         resolves the configured file on every call.
         """
         policy = self._model_filters if filters is None else ModelFilters.parse(filters)
+        # A failed/empty fresh discovery must not leave old effort choices
+        # masquerading as current account metadata.
+        self._reasoning_catalog = None
         try:
             await self._ensure_valid_tokens(fresh_from_file=True)
+            account = self._media_account()
             if self.auth_mode == plan_auth.MODE:
                 from .models import fetch_plan_models
 
@@ -739,6 +752,14 @@ class ChatGPTProvider:
                 entries, include_speed_variants=False, strict=True, image_models=self._image_models,
             )
             self._remember_media_catalog(models)
+            self._reasoning_catalog = (
+                time.monotonic(), account,
+                {
+                    entry["slug"]: tuple(efforts)
+                    for entry in entries
+                    if (efforts := reasoning_efforts(entry))
+                },
+            )
         except kernel_errors.LLMError:
             raise
         except httpx.TimeoutException:
@@ -1104,6 +1125,15 @@ class ChatGPTProvider:
         tokens = self._tokens or {}
         return (self.auth_mode, *(tokens.get(k) for k in ("account_id", "subject", "client_id")))
 
+    def _observed_reasoning_efforts(self) -> dict[str, list[str]]:
+        """Detached choices from fresh discovery, never static availability."""
+        if self._reasoning_catalog is None:
+            return {}
+        at, account, choices = self._reasoning_catalog
+        if account != self._media_account() or time.monotonic() - at >= self._models_cache_ttl:
+            return {}
+        return {model: list(efforts) for model, efforts in choices.items()}
+
     def _remember_media_catalog(self, models: list[ModelInfo]) -> None:
         self._media_catalog = (time.monotonic(), self._media_account(), {
             row.id: "vision" in row.capabilities for row in models
@@ -1448,7 +1478,7 @@ class ChatGPTProvider:
                 )
             payload.update(self.extra_request_params)
 
-        _validate_gpt_6_2_payload(payload)
+        _validate_reasoning_model_payload(payload)
         if self.auth_mode == plan_auth.MODE:
             payload = prepare_plan_payload(payload, request)
         validate_image_budget(payload, plan=self.auth_mode == plan_auth.MODE)

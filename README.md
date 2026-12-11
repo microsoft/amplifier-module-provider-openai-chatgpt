@@ -96,7 +96,8 @@ the configured defaults. `{}` also disables configured dated suppression.
 `hide_dated: true` hides a `YYYY-MM-DD` snapshot only when its matching undated
 alias is selected. It defaults to false for this provider. Built-in `gpt-6*`
 recommendations omit `gpt-6-astra` only when the eligible account catalog also
-returns `gpt-6.2-astra`, and omit `gpt-6-sol` / `gpt-6.1-sol` only when it returns
+returns `gpt-6.2-astra` or `gpt-6.3-astra`, and omit `gpt-6.2-astra` when it
+returns `gpt-6.3-astra`. They omit `gpt-6-sol` / `gpt-6.1-sol` only when it returns
 `gpt-6.2-sol`. The corresponding established `-fast` IDs follow their old base;
 a successor `-fast` ID alone does not supersede anything. No synthetic model is
 added. Without the successor base, the older recommendation remains.
@@ -116,6 +117,19 @@ extension without I/O using version 1, source `provider-api`, `filters_keyword`,
 `filters_schema`, `default_filters`, `unfiltered: {}`, and `override: replace`.
 Configuration and returned metadata are independent snapshots; invalid filter
 types or keys fail before authentication.
+
+Account-reported `supported_reasoning_levels` now survive conversion: a model
+with supported fixed efforts advertises `reasoning`, and a supported
+`default_reasoning_level` becomes `ModelInfo.defaults["reasoning_effort"]`.
+Both object (`{"effort": "low", ...}`) and legacy string entries are understood.
+`get_model_list_info()["request_reasoning_efforts"]` exposes detached ordered
+choices by exact account slug after a successful `list_models()` call. Before
+discovery, after failed/empty discovery, after an in-memory account change, or
+once `models_cache_ttl` expires, this map is empty. This local metadata read
+performs no authentication or network I/O; consumers must still refresh inventory
+to check current access. It never substitutes the public API's effort registry.
+Orchestration modes such as `ultra` and `persistent` are not fixed-effort choices
+and are not advertised by this adapter.
 
 Listing does not alter an explicit inference model, request parameters, or
 the inference-only cache. Older models remain
@@ -180,6 +194,20 @@ path, not evidence of subscription entitlement. No 6.2 fallback rows, public API
 context/output limits, prices or effort enums are substituted for account data.
 Plan mode still requires its own account catalog, with no static fallback.
 
+GPT-6.3 Astra follows the same endpoint-backed contract. The
+[official Codex catalog](https://github.com/openai/codex/blob/ef01c8ab6782d9c9b4aa51786d08aee3d3104e74/codex-rs/models-manager/models.json)
+lists `gpt-6.3-astra`, effective context 272,000, maximum context 872,000, and
+default effort `low`. These are subscription metadata, not the public API's
+1,050,000-token context. Discovery preserves the account's effective
+`context_window`; if it omits an output limit, discovery reports `0` (unknown).
+No Astra 6.3 fallback row, Pro model, synthetic discovery ID, or subscription
+availability claim is added. Fixed efforts `low`, `medium`, `high`, `xhigh`,
+`max` are exposed only when the selected account reports them. Image input uses
+the existing validated PNG/JPEG adapter. Audio, video, automatic delegation and
+persistent reasoning are not implemented or advertised. Codex's established
+`-fast` inference shorthand still sends the base ID with `service_tier: priority`;
+plan mode preserves literal IDs. No Ultrafast mode is added.
+
 For exact GPT-6.2 Astra/Sol requests (including their `-fast` forms), a literal
 wire `reasoning.effort: none` is rejected. The existing mount-config
 `reasoning_effort: none` still means *omit the effort*, not an API value.
@@ -199,6 +227,10 @@ request, mount configuration or extra wire parameters. Account-reported
 metadata and the selected subscription backend determine support; pass-through
 does not claim that every account accepts each value. This does not change
 literal request `none` rejection or mount-config `none` omission above.
+GPT-6.3 Astra has the same request `none` rejection and mount-config omission
+semantics, while retaining subscription-channel pass-through for other efforts.
+The known 6.2 sampling restrictions are not extended to 6.3 without subscription
+route evidence. This does not relax the plan route's explicit-field restrictions.
 
 Resolution happens **lazily**, at the first moment a concrete model name is
 actually needed (the first `complete()` call), and is **cached** for the

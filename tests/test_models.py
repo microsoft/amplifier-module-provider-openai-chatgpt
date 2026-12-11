@@ -243,3 +243,29 @@ class TestToModelInfos:
             assert m.display_name, f"ModelInfo missing display_name: {m}"
             assert m.context_window > 0, f"ModelInfo missing context_window: {m}"
             assert m.max_output_tokens > 0, f"ModelInfo missing max_output_tokens: {m}"
+
+
+@pytest.mark.parametrize("levels,default,expected", [
+    (None, "low", []),
+    ([], "low", []),
+    ("high", "high", []),
+    ([{"effort": "persistent"}, {"effort": "ultra"}], "persistent", []),
+    ([None, {}, {"effort": []}, True, "future-mode"], "high", []),
+    (["high", "high", {"effort": "max"}], "high", ["high", "max"]),
+])
+def test_reasoning_metadata_only_exposes_fixed_backend_choices(levels, default, expected):
+    from amplifier_module_provider_openai_chatgpt.models import reasoning_efforts, to_model_infos
+
+    entry = _make_entry("account-slug", speed_tiers=["fast"])
+    entry.update(supported_reasoning_levels=levels, default_reasoning_level=default,
+                 input_modalities=["text", "audio", "video"])
+    assert reasoning_efforts(entry) == expected
+    rows = to_model_infos([entry])
+    assert [row.capabilities for row in rows] == [
+        ["reasoning"] if expected else [],
+    ] * 2
+    assert rows[0].defaults == (
+        {"reasoning_effort": default} if default in expected else {}
+    )
+    rows[0].defaults["reasoning_effort"] = "mutated"
+    assert rows[1].defaults.get("reasoning_effort") != "mutated"

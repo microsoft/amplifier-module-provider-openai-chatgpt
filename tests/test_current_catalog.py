@@ -43,9 +43,10 @@ def test_compatibility_matrix_has_only_current_clean_models():
 @pytest.mark.parametrize("mode", ["chatgpt_codex", "chatgpt_plan"])
 @pytest.mark.parametrize("model", [
     "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-fast", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
 ])
 @pytest.mark.parametrize("effort", ["low", "medium"])
-def test_62_exact_ids_efforts_and_config_omission_sentinel(mode, model, effort):
+def test_current_exact_ids_efforts_and_config_omission_sentinel(mode, model, effort):
     provider = ChatGPTProvider({
         "auth_mode": mode, "default_model": model, "reasoning_effort": "none",
     })
@@ -86,11 +87,27 @@ def test_62_final_payload_rejects_incompatible_extra_fields(mode, extra, param):
 
 
 @pytest.mark.parametrize("mode", ["chatgpt_codex", "chatgpt_plan"])
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol-fast"])
-def test_62_explicit_request_none_is_not_silently_omitted(mode, model):
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-astra", "gpt-6.2-sol-fast", "gpt-6.3-astra", "gpt-6.3-astra-fast",
+])
+def test_current_explicit_request_none_is_not_silently_omitted(mode, model):
     provider = ChatGPTProvider({"auth_mode": mode, "default_model": model})
     with pytest.raises(llm_errors.InvalidRequestError, match="reasoning.effort=none"):
         provider._build_payload(ChatRequest(messages=[], reasoning_effort="none"))
+
+
+@pytest.mark.parametrize("mode", ["chatgpt_codex", "chatgpt_plan"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.3-astra-fast"])
+@pytest.mark.parametrize("reasoning", ["none", {"effort": "none"}])
+def test_63_final_extra_wire_none_is_rejected(mode, model, reasoning):
+    provider = ChatGPTProvider({
+        "auth_mode": mode, "default_model": "old-pin",
+        "extra_request_params": {"model": model, "reasoning": reasoning},
+    })
+    with pytest.raises(llm_errors.InvalidRequestError) as caught:
+        provider._build_payload(ChatRequest(messages=[], reasoning_effort="low"))
+    assert caught.value.error_param == "reasoning.effort=none"
+    assert caught.value.retryable is False
 
 
 def test_62_native_sampling_preserves_each_channel_contract():
