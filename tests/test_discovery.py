@@ -752,12 +752,17 @@ async def test_only_eligible_successor_base_supersedes_on_each_fresh_call(
 
 
 @pytest.mark.asyncio
-async def test_codex_non_api_successor_does_not_supersede(monkeypatch):
+@pytest.mark.parametrize("old,successor", [
+    ("gpt-6-sol", "gpt-6.2-sol"),
+    ("gpt-6-astra", "gpt-6.3-astra"),
+    ("gpt-6.2-astra", "gpt-6.3-astra"),
+])
+async def test_codex_non_api_successor_does_not_supersede(monkeypatch, old, successor):
     provider = _make_provider(CODEX_MODE)
     _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [
-        _entry("gpt-6-sol"), _entry("gpt-6.2-sol", supported_in_api=False),
+        _entry(old), _entry(successor, supported_in_api=False),
     ]}))
-    assert _ids(await provider.list_models()) == ["gpt-6-sol"]
+    assert _ids(await provider.list_models()) == [old]
 
 
 @pytest.mark.asyncio
@@ -782,9 +787,11 @@ async def test_latest_skips_known_old_bases_only_when_successor_base_available(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol-fast"])
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-astra", "gpt-6.2-sol-fast", "gpt-6.3-astra", "gpt-6.3-astra-fast",
+])
 @pytest.mark.parametrize("terminal_error", [False, True])
-async def test_62_final_completion_keeps_transport_identity_and_terminal_errors(
+async def test_current_completion_keeps_transport_identity_and_terminal_errors(
     provider, monkeypatch, model, terminal_error,
 ):
     provider.default_model = model
@@ -844,10 +851,11 @@ async def test_62_final_completion_keeps_transport_identity_and_terminal_errors(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [
     "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-fast", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
 ])
-@pytest.mark.parametrize("effort", ["high", "minimal", "xhigh", "max"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "minimal", "xhigh", "max"])
 @pytest.mark.parametrize("source", ["request", "config", "extra"])
-async def test_62_subscription_effort_passes_through_complete_to_wire(
+async def test_subscription_effort_passes_through_complete_to_wire(
     provider, monkeypatch, model, effort, source,
 ):
     """Public API effort registries are not a subscription-channel allowlist."""
@@ -905,6 +913,7 @@ async def test_62_subscription_effort_passes_through_complete_to_wire(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pin", [
     "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-sol-fast",
+    "gpt-6.2-astra", "gpt-6.2-astra-fast",
 ])
 async def test_superseded_explicit_pin_still_reaches_same_wire_id(
     provider, monkeypatch, pin,
@@ -918,6 +927,7 @@ async def test_superseded_explicit_pin_still_reaches_same_wire_id(
         if request.method == "GET":
             return httpx.Response(200, json={"models": [
                 _entry(pin), _entry("gpt-6.2-astra"), _entry("gpt-6.2-sol"),
+                _entry("gpt-6.3-astra"),
             ]})
         body = json.loads(request.content)
         assert body["model"] == wire_id
@@ -937,6 +947,165 @@ async def test_superseded_explicit_pin_still_reaches_same_wire_id(
     await provider.complete(ChatRequest(messages=[Message(role="user", content="test")]))
     assert provider.default_model == pin
     assert [request.method for request in calls] == ["GET", "POST"]
+
+
+@pytest.mark.asyncio
+async def test_63_account_metadata_survives_conversion_without_api_assumptions(
+    provider, monkeypatch,
+):
+    # Shape and effective context from the official Codex catalog at
+    # ef01c8ab6782d9c9b4aa51786d08aee3d3104e74, not an entitlement fixture.
+    efforts = ["low", "medium", "high", "xhigh", "max"]
+    astra = _entry(
+        "gpt-6.3-astra",
+        context_window=272_000, max_context_window=872_000,
+        input_modalities=["text", "image", "audio"],
+        supported_reasoning_levels=[
+            {"effort": effort, "description": effort}
+            for effort in [*efforts, "ultra", "persistent"]
+        ],
+        default_reasoning_level="low",
+        additional_speed_tiers=["fast"],
+    )
+    astra.pop("max_output_tokens")  # Official subscription catalog omits this.
+    original = copy.deepcopy(astra)
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [astra]}))
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
+    rows = await provider.list_models()
+    assert _ids(rows) == ["gpt-6.3-astra"]  # No synthetic -fast, pro or ultrafast.
+    row = rows[0]
+    assert row.context_window == 272_000
+    assert row.max_output_tokens == 0
+    assert row.capabilities == ["vision", "reasoning"]
+    assert row.defaults == {"reasoning_effort": "low"}
+    choices = provider.get_model_list_info()["request_reasoning_efforts"]
+    assert choices == {"gpt-6.3-astra": efforts}
+    choices["gpt-6.3-astra"].clear()
+    row.defaults["reasoning_effort"] = "high"
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {
+        "gpt-6.3-astra": efforts,
+    }
+    assert astra == original
+    # No public API limit, price or availability added to the legacy fallback.
+    assert not any("6.3" in entry["slug"] for entry in models.FALLBACK_MODELS)
+    assert provider.default_model == "configured-but-not-in-inventory"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-astra", "gpt-6.2-astra-fast", "gpt-6.2-sol", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
+])
+@pytest.mark.parametrize("objects", [False, True])
+@pytest.mark.parametrize("levels,expected", [
+    (["none", "low", "minimal"], ["low", "minimal"]),
+    (["none"], []),
+])
+async def test_discovery_never_advertises_validator_rejected_none(
+    provider, monkeypatch, model, objects, levels, expected,
+):
+    entry = _entry(
+        model, supported_reasoning_levels=[
+            {"effort": effort} if objects else effort for effort in levels
+        ],
+        default_reasoning_level="none", input_modalities=["text"],
+    )
+    original = copy.deepcopy(entry)
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [entry]}))
+    rows = await provider.list_models()
+    assert _ids(rows) == [model]
+    assert rows[0].defaults == {}  # Do not invent a replacement default.
+    assert rows[0].capabilities == (["reasoning"] if expected else [])
+    choices = provider.get_model_list_info()["request_reasoning_efforts"]
+    assert choices == ({model: expected} if expected else {})
+    # Each advertised choice really passes local payload validation.
+    for effort in choices.get(model, []):
+        payload = provider._build_payload(ChatRequest(
+            messages=[], model=model, reasoning_effort=effort,
+        ))
+        assert payload["reasoning"]["effort"] == effort
+    with pytest.raises(llm_errors.InvalidRequestError, match="reasoning.effort=none"):
+        provider._build_payload(ChatRequest(messages=[], model=model, reasoning_effort="none"))
+    config_provider = ChatGPTProvider({
+        "auth_mode": provider.auth_mode, "default_model": model, "reasoning_effort": "none",
+    })
+    assert "reasoning" not in config_provider._build_payload(ChatRequest(messages=[]))
+    assert entry == original
+    if expected:
+        choices[model].append("none")
+        assert provider.get_model_list_info()["request_reasoning_efforts"] == {model: expected}
+
+
+@pytest.mark.asyncio
+async def test_reasoning_metadata_is_bound_to_observation_account_and_freshness(
+    provider, monkeypatch,
+):
+    entry = _entry("account-specific-slug", supported_reasoning_levels=["high"],
+                   default_reasoning_level="high", input_modalities=["text"])
+    catalog = {"models": [entry]}
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json=catalog))
+    rows = await provider.list_models(filters={})
+    assert rows[0].capabilities == ["reasoning"]
+    assert rows[0].defaults == {"reasoning_effort": "high"}
+    expected = {"account-specific-slug": ["high"]}
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == expected
+    provider._tokens["account_id"] = "another-account"
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
+    provider._tokens["account_id"] = "fixture-account"
+    provider._models_cache_ttl = 0
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
+    provider._models_cache_ttl = 3600
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == expected
+    catalog["models"] = []
+    assert await provider.list_models(filters={}) == []
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
+    catalog["models"] = [entry]
+    await provider.list_models(filters={})
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == expected
+    catalog["models"] = "malformed"
+    with pytest.raises(llm_errors.LLMError):
+        await provider.list_models(filters={})
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eligible", [False, True])
+async def test_63_supersession_requires_literal_eligible_base(provider, monkeypatch, eligible):
+    old = ["gpt-6-astra", "gpt-6-astra-fast", "gpt-6.2-astra", "gpt-6.2-astra-fast"]
+    unaffected = ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra-preview",
+                  "gpt-6.2-astra-2026-11-01"]
+    entries = [_entry(slug) for slug in [*old, *unaffected, "gpt-6.3-astra-fast"]]
+    if eligible:
+        entries.append(_entry("gpt-6.3-astra"))
+    else:
+        entries.append(_entry("gpt-6.3-astra", visibility="hide"))
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": entries}))
+    expected = [*unaffected, "gpt-6.3-astra-fast", "gpt-6.3-astra"] if eligible else [
+        *old[2:], *unaffected, "gpt-6.3-astra-fast",
+    ]
+    assert _ids(await provider.list_models()) == expected
+    unfiltered = [*old, *unaffected, "gpt-6.3-astra-fast"]
+    if eligible:
+        unfiltered.append("gpt-6.3-astra")
+    assert _ids(await provider.list_models(filters={})) == unfiltered
+    assert _ids(await provider.list_models(filters={"include": old})) == old
+    provider.default_model = "latest"
+    provider._models_cache = provider._resolved_default_model = None
+    # Non-Astra models retain endpoint order; there is no numerical ranking.
+    assert await provider._resolve_default_model() == (
+        "gpt-6.2-sol" if eligible else "gpt-6.2-astra"
+    )
+
+
+@pytest.mark.asyncio
+async def test_63_base_can_supersede_astra_without_62_in_catalog(provider, monkeypatch):
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [
+        _entry("gpt-6-astra"), _entry("gpt-6.3-astra"),
+    ]}))
+    assert _ids(await provider.list_models()) == ["gpt-6.3-astra"]
+    provider.default_model = "latest"
+    provider._models_cache = provider._resolved_default_model = None
+    assert await provider._resolve_default_model() == "gpt-6.3-astra"
 
 
 # Common conformance vectors from OpenAI PR141, commit 38b7b26.
@@ -990,7 +1159,7 @@ async def test_config_and_metadata_are_immutable_snapshots(monkeypatch, provider
     info = p.get_model_list_info()
     assert set(info) == {
         "version", "source", "filters_keyword", "filters_schema",
-        "default_filters", "unfiltered", "override",
+        "default_filters", "unfiltered", "override", "request_reasoning_efforts",
     }
     assert info["version"] == 1 and info["source"] == "provider-api"
     assert info["filters_keyword"] == "filters" and info["override"] == "replace"

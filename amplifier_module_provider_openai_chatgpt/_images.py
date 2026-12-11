@@ -18,7 +18,10 @@ _DATA_URL = re.compile(r"data:image/[^;,\s]+;base64,[A-Za-z0-9+/=]+")
 # The Codex client publishes explicit input modalities. Plan supports image input
 # for public models that accept it, subject to the signed-in account's catalog.
 IMAGE_MODEL_EVIDENCE = "https://github.com/openai/codex/blob/7edf91b13c54f20aab22fece0abfa4a5c28379b3/codex-rs/models-manager/models.json"
+# Astra 6.3 image modality, not subscription availability or audio support:
+# https://github.com/openai/codex/blob/ef01c8ab6782d9c9b4aa51786d08aee3d3104e74/codex-rs/models-manager/models.json
 PLAN_IMAGE_MODELS = frozenset({
+    "gpt-6.3-astra",
     "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra",
     "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
 })

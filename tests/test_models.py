@@ -243,3 +243,71 @@ class TestToModelInfos:
             assert m.display_name, f"ModelInfo missing display_name: {m}"
             assert m.context_window > 0, f"ModelInfo missing context_window: {m}"
             assert m.max_output_tokens > 0, f"ModelInfo missing max_output_tokens: {m}"
+
+
+@pytest.mark.parametrize("levels,default,expected", [
+    (None, "low", []),
+    ([], "low", []),
+    ("high", "high", []),
+    ([{"effort": "persistent"}, {"effort": "ultra"}], "persistent", []),
+    ([None, {}, {"effort": []}, True, "future-mode"], "high", []),
+    (["high", "high", {"effort": "max"}], "high", ["high", "max"]),
+])
+def test_reasoning_metadata_only_exposes_fixed_backend_choices(levels, default, expected):
+    from amplifier_module_provider_openai_chatgpt.models import reasoning_efforts, to_model_infos
+
+    entry = _make_entry("account-slug", speed_tiers=["fast"])
+    entry.update(supported_reasoning_levels=levels, default_reasoning_level=default,
+                 input_modalities=["text", "audio", "video"])
+    assert reasoning_efforts(entry) == expected
+    rows = to_model_infos([entry])
+    assert [row.capabilities for row in rows] == [
+        ["reasoning"] if expected else [],
+    ] * 2
+    assert rows[0].defaults == (
+        {"reasoning_effort": default} if default in expected else {}
+    )
+    rows[0].defaults["reasoning_effort"] = "mutated"
+    assert rows[1].defaults.get("reasoning_effort") != "mutated"
+
+
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-astra", "gpt-6.2-astra-fast", "gpt-6.2-sol", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
+])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("levels,default,expected", [
+    (["none", "low"], "none", ["low"]),
+    ([{"effort": "none"}, {"effort": "low"}], "none", ["low"]),
+    (["none"], "none", []),
+    (["none", "low"], "low", ["low"]),
+])
+def test_conversion_omits_no_none_model_choices_and_defaults(
+    model, strict, levels, default, expected,
+):
+    from copy import deepcopy
+    from amplifier_module_provider_openai_chatgpt.models import reasoning_efforts, to_model_infos
+
+    entry = _make_entry(model, speed_tiers=["fast"])
+    entry.update(supported_reasoning_levels=levels, default_reasoning_level=default,
+                 input_modalities=["text"])
+    original = deepcopy(entry)
+    assert reasoning_efforts(entry) == expected
+    rows = to_model_infos([entry], strict=strict)
+    for row in rows:  # The legacy synthetic speed row must agree as well.
+        assert row.capabilities == (["reasoning"] if expected else [])
+        assert row.defaults == ({"reasoning_effort": "low"} if default == "low" else {})
+    assert entry == original
+
+
+@pytest.mark.parametrize("model", [
+    "account-model", "gpt-6-astra", "gpt-6.2-astra-preview",
+    "gpt-6.3-astra-2026-12-11", "gpt-6.3-astra-pro", "gpt-6.3-astra-ultrafast",
+])
+def test_no_none_metadata_restriction_does_not_expand_to_unmatched_ids(model):
+    from amplifier_module_provider_openai_chatgpt.models import reasoning_efforts, to_model_infos
+
+    entry = _make_entry(model)
+    entry.update(supported_reasoning_levels=["none", "low"], default_reasoning_level="none")
+    assert reasoning_efforts(entry) == ["none", "low"]
+    assert to_model_infos([entry], strict=True)[0].defaults == {"reasoning_effort": "none"}

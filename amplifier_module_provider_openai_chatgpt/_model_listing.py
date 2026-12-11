@@ -10,9 +10,10 @@ from fnmatch import fnmatchcase
 # successor base in this account's catalog supersedes these known older IDs.
 # Keep this explicit; previews, dated pins and other families are independent.
 _KNOWN_SUCCESSORS = {
-    "gpt-6-astra": "gpt-6.2-astra",
-    "gpt-6-sol": "gpt-6.2-sol",
-    "gpt-6.1-sol": "gpt-6.2-sol",
+    "gpt-6-astra": ("gpt-6.2-astra", "gpt-6.3-astra"),
+    "gpt-6.2-astra": ("gpt-6.3-astra",),
+    "gpt-6-sol": ("gpt-6.2-sol",),
+    "gpt-6.1-sol": ("gpt-6.2-sol",),
 }
 
 
@@ -26,8 +27,8 @@ def superseded_recommendations(ids: list[str]) -> set[str]:
     available = set(ids)
     return {
         variant
-        for old, successor in _KNOWN_SUCCESSORS.items()
-        if successor in available
+        for old, successors in _KNOWN_SUCCESSORS.items()
+        if any(successor in available for successor in successors)
         for variant in (old, f"{old}-fast")
         if variant in available
     }
