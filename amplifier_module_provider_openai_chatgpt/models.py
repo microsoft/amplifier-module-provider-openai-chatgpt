@@ -28,6 +28,15 @@ MODELS_CLIENT_VERSION = "99.99.99"
 DEFAULT_CACHE_TTL_SECONDS = 3600
 DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 
+# Shared negative policy for literal request efforts, not an availability list
+# or a replacement for account-reported positive choices. Keep discovery and
+# the final wire validator aligned for these exact subscription IDs.
+REASONING_NONE_UNSUPPORTED_MODELS = frozenset({
+    "gpt-6.2-astra", "gpt-6.2-sol",
+    "gpt-6.2-astra-fast", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
+})
+
 # ---------------------------------------------------------------------------
 # Fallback model catalog
 # ---------------------------------------------------------------------------
@@ -273,6 +282,8 @@ def reasoning_efforts(entry: dict[str, Any]) -> list[str]:
     if not isinstance(levels, list):
         return []
     fixed = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    if entry.get("slug") in REASONING_NONE_UNSUPPORTED_MODELS:
+        fixed.discard("none")
     result: list[str] = []
     for level in levels:
         effort = level.get("effort") if isinstance(level, dict) else level

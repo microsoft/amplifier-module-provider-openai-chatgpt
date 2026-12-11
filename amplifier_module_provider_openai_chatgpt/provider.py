@@ -63,6 +63,7 @@ from .models import (
     FALLBACK_MODELS,
     LATEST_MODEL_SENTINEL,
     MODELS_CLIENT_VERSION,
+    REASONING_NONE_UNSUPPORTED_MODELS,
     fetch_models,
     is_variant_model_id,
     reasoning_efforts,
@@ -359,11 +360,7 @@ def _validate_reasoning_model_payload(payload: dict[str, Any]) -> None:
     for supported levels. Config's legacy "none" omission sentinel is already
     resolved; a literal wire effort of "none" must fail, not be coerced.
     """
-    if payload.get("model") not in {
-        "gpt-6.2-astra", "gpt-6.2-sol",
-        "gpt-6.2-astra-fast", "gpt-6.2-sol-fast",
-        "gpt-6.3-astra", "gpt-6.3-astra-fast",
-    }:
+    if payload.get("model") not in REASONING_NONE_UNSUPPORTED_MODELS:
         return
 
     def unsupported(param: str) -> None:

@@ -992,6 +992,51 @@ async def test_63_account_metadata_survives_conversion_without_api_assumptions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-astra", "gpt-6.2-astra-fast", "gpt-6.2-sol", "gpt-6.2-sol-fast",
+    "gpt-6.3-astra", "gpt-6.3-astra-fast",
+])
+@pytest.mark.parametrize("objects", [False, True])
+@pytest.mark.parametrize("levels,expected", [
+    (["none", "low", "minimal"], ["low", "minimal"]),
+    (["none"], []),
+])
+async def test_discovery_never_advertises_validator_rejected_none(
+    provider, monkeypatch, model, objects, levels, expected,
+):
+    entry = _entry(
+        model, supported_reasoning_levels=[
+            {"effort": effort} if objects else effort for effort in levels
+        ],
+        default_reasoning_level="none", input_modalities=["text"],
+    )
+    original = copy.deepcopy(entry)
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [entry]}))
+    rows = await provider.list_models()
+    assert _ids(rows) == [model]
+    assert rows[0].defaults == {}  # Do not invent a replacement default.
+    assert rows[0].capabilities == (["reasoning"] if expected else [])
+    choices = provider.get_model_list_info()["request_reasoning_efforts"]
+    assert choices == ({model: expected} if expected else {})
+    # Each advertised choice really passes local payload validation.
+    for effort in choices.get(model, []):
+        payload = provider._build_payload(ChatRequest(
+            messages=[], model=model, reasoning_effort=effort,
+        ))
+        assert payload["reasoning"]["effort"] == effort
+    with pytest.raises(llm_errors.InvalidRequestError, match="reasoning.effort=none"):
+        provider._build_payload(ChatRequest(messages=[], model=model, reasoning_effort="none"))
+    config_provider = ChatGPTProvider({
+        "auth_mode": provider.auth_mode, "default_model": model, "reasoning_effort": "none",
+    })
+    assert "reasoning" not in config_provider._build_payload(ChatRequest(messages=[]))
+    assert entry == original
+    if expected:
+        choices[model].append("none")
+        assert provider.get_model_list_info()["request_reasoning_efforts"] == {model: expected}
+
+
+@pytest.mark.asyncio
 async def test_reasoning_metadata_is_bound_to_observation_account_and_freshness(
     provider, monkeypatch,
 ):

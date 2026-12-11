@@ -128,6 +128,11 @@ discovery, after failed/empty discovery, after an in-memory account change, or
 once `models_cache_ttl` expires, this map is empty. This local metadata read
 performs no authentication or network I/O; consumers must still refresh inventory
 to check current access. It never substitutes the public API's effort registry.
+For the exact 6.2 Astra/Sol and 6.3 Astra IDs (including their `-fast` forms),
+the adapter removes backend-reported `none` from request choices because its
+wire validator rejects that literal effort. A rejected default is omitted,
+never replaced with a guessed effort. Saved mount-config `none` still means
+omit the parameter.
 Orchestration modes such as `ultra` and `persistent` are not fixed-effort choices
 and are not advertised by this adapter.
 
