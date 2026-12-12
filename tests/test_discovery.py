@@ -1271,3 +1271,27 @@ async def test_explicit_older_inference_survives_listing_policy(provider, monkey
         model="gpt-5.4", messages=[Message(role="user", content="fixture")],
     ))
     assert [request.method for request in requests] == ["GET", "GET", "POST"]
+
+
+@pytest.mark.asyncio
+async def test_list_models_advertises_fast_and_cheap_only_for_lightweight_tiers(
+    provider, monkeypatch,
+):
+    entries = [
+        _entry("gpt-6.2-sol"),
+        _entry("gpt-6.2-sol-fast"),
+        _entry("gpt-6.1-sol"),
+        _entry("gpt-6-luna"),
+        _entry("gpt-5.6-luna"),
+        _entry("gpt-5.4-mini"),
+        _entry("gpt-5.4-nano"),
+    ]
+    _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": entries}))
+    by_id = {row.id: row for row in await provider.list_models(filters={})}
+
+    for fast_id in ("gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini", "gpt-5.4-nano"):
+        assert "fast" in by_id[fast_id].capabilities
+        assert "cheap" in by_id[fast_id].capabilities
+    for flagship_id in ("gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.1-sol"):
+        assert "fast" not in by_id[flagship_id].capabilities
+        assert "cheap" not in by_id[flagship_id].capabilities
