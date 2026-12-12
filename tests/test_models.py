@@ -311,3 +311,62 @@ def test_no_none_metadata_restriction_does_not_expand_to_unmatched_ids(model):
     entry.update(supported_reasoning_levels=["none", "low"], default_reasoning_level="none")
     assert reasoning_efforts(entry) == ["none", "low"]
     assert to_model_infos([entry], strict=True)[0].defaults == {"reasoning_effort": "none"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("slug", [
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "o4-mini",
+    "gpt-6-luna-2026-10-01",
+])
+def test_fast_tier_models_advertise_fast_and_cheap_capabilities(slug: str, strict: bool) -> None:
+    from amplifier_module_provider_openai_chatgpt.models import to_model_infos
+
+    entry = _make_entry(slug, speed_tiers=["fast"])
+    rows = to_model_infos([entry], strict=strict)
+    base = next(row for row in rows if row.id == slug)
+    assert "fast" in base.capabilities
+    assert "cheap" in base.capabilities
+
+    # Synthetic priority -fast speed-tier variants do not advertise fast/cheap.
+    speed_variant = next(row for row in rows if row.id == f"{slug}-fast")
+    assert "fast" not in speed_variant.capabilities
+    assert "cheap" not in speed_variant.capabilities
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("slug", [
+    "gpt-6.2-sol",
+    "gpt-6.2-sol-fast",
+    "gpt-6.1-sol",
+    "gpt-6.1-sol-fast",
+    "gpt-6.3-astra",
+    "gpt-6.3-astra-fast",
+    "gpt-5.6-terra",
+    "gpt-5.5",
+    "gpt-6-luna-fast",
+])
+def test_flagship_and_speed_tier_models_omit_fast_and_cheap_capabilities(
+    slug: str, strict: bool,
+) -> None:
+    from amplifier_module_provider_openai_chatgpt.models import to_model_infos
+
+    entry = _make_entry(slug, speed_tiers=["fast"])
+    for row in to_model_infos([entry], strict=strict):
+        assert "fast" not in row.capabilities
+        assert "cheap" not in row.capabilities
+
+
+def test_fallback_models_fast_and_cheap_capabilities() -> None:
+    from amplifier_module_provider_openai_chatgpt.models import FALLBACK_MODELS, to_model_infos
+
+    by_id = {m.id: m for m in to_model_infos(FALLBACK_MODELS)}
+    for fast_id in ("gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini"):
+        assert "fast" in by_id[fast_id].capabilities
+        assert "cheap" in by_id[fast_id].capabilities
+    for non_fast_id in ("gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-5.6-sol", "gpt-5.6-terra"):
+        assert "fast" not in by_id[non_fast_id].capabilities
+        assert "cheap" not in by_id[non_fast_id].capabilities

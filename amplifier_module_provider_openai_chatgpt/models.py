@@ -138,6 +138,22 @@ FALLBACK_MODELS: list[dict[str, Any]] = [
 # `_resolve_default_model` for the resolution precedence.
 LATEST_MODEL_SENTINEL = "latest"
 
+_FAST_TIER_TOKENS = frozenset({"luna", "mini", "nano"})
+
+
+def is_fast_tier_model(model_id: str) -> bool:
+    """True if ``model_id`` is a lightweight fast/cheap base model tier.
+
+    Matches lightweight model families (``*-luna``, ``*-mini``, ``*-nano``)
+    while excluding flagship models and ``-fast`` priority speed-tier variants
+    (e.g. ``gpt-6.2-sol-fast``).
+    """
+    lowered = model_id.casefold()
+    if lowered.endswith("-fast"):
+        return False
+    tokens = lowered.split("-")
+    return len(tokens) > 1 and any(token in _FAST_TIER_TOKENS for token in tokens[1:])
+
 
 def is_variant_model_id(model_id: str) -> bool:
     """True if `model_id` is a speed/size variant, not a flagship base model.
@@ -350,7 +366,12 @@ def to_model_infos(
         else:
             vision = slug in image_models
         efforts = reasoning_efforts(entry)
-        capabilities = (["vision"] if vision else []) + (["reasoning"] if efforts else [])
+        base_capabilities = (["vision"] if vision else []) + (["reasoning"] if efforts else [])
+        capabilities = (
+            [*base_capabilities, "fast", "cheap"]
+            if is_fast_tier_model(slug)
+            else base_capabilities
+        )
         defaults: dict[str, Any] = {}
         default_effort = entry.get("default_reasoning_level")
         if isinstance(default_effort, str) and default_effort in efforts:
@@ -373,7 +394,7 @@ def to_model_infos(
                 ModelInfo(
                     id=f"{slug}-fast",
                     display_name=f"{display_name} (fast)",
-                    capabilities=list(capabilities),
+                    capabilities=list(base_capabilities),
                     context_window=context_window,
                     max_output_tokens=max_output_tokens,
                     defaults=dict(defaults),
