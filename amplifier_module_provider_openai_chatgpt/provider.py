@@ -586,6 +586,133 @@ class ChatGPTProvider:
             return None
         return None
 
+    @staticmethod
+    def _strip_media_for_budget(dumped_request: Any) -> Any:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request
+        new_messages = []
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return {**dumped_request, "messages": new_messages} if changed else dumped_request
+
+    def _model_limits_for(self, model_id: str | None) -> tuple[int, int] | None:
+        if not model_id or model_id == LATEST_MODEL_SENTINEL:
+            return self._known_model_limits()
+        lookup = model_id
+        if self.auth_mode != plan_auth.MODE and lookup.endswith("-fast"):
+            lookup = lookup.removesuffix("-fast")
+        models = (
+            self._models_cache[1]
+            if self._models_cache is not None
+            else (
+                []
+                if self.auth_mode == plan_auth.MODE
+                else to_model_infos(FALLBACK_MODELS)
+            )
+        )
+        for model in models:
+            if model.id != lookup:
+                continue
+            cw, mo = model.context_window, model.max_output_tokens
+            if (
+                isinstance(cw, int)
+                and not isinstance(cw, bool)
+                and cw > 0
+                and isinstance(mo, int)
+                and not isinstance(mo, bool)
+                and mo > 0
+            ):
+                return cw, mo
+            return None
+        # Never fall back to the default model's limits for an explicit unknown model.
+        return None
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Return synchronous preflight input budget when model limits are known.
+
+        Never triggers OAuth login or catalog network fetches.
+        """
+        import math
+
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        model_id = request.model or options.get("model") or self._resolved_default_model or self.default_model
+        limits = self._model_limits_for(model_id if isinstance(model_id, str) else None)
+        if limits is None:
+            return None
+        context_window, default_output = limits
+        req_out = request.max_output_tokens or options.get("max_output_tokens") or options.get("max_tokens")
+        output_reserve = (
+            int(req_out)
+            if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
+            else default_output
+        )
+        # ChatGPT Codex backend does not accept max_output_tokens on the wire and its
+        # advertised context_window (e.g. 272,000) is already the effective input window
+        # (net of the 128K output budget on 400K-total models). Subtract only a bounded
+        # safety buffer instead of double-subtracting 128K.
+        safety_margin = min(4096, max(1, context_window // 16))
+        allowance = max(1, context_window - safety_margin)
+        sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
+        serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        estimated = max(context_estimate, math.ceil(serialized / 3.0))
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        return {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(output_reserve),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+
     def get_info(self) -> ProviderInfo:
         """Return provider metadata.
 
