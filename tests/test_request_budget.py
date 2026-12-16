@@ -33,7 +33,10 @@ def test_chatgpt_request_budget_uses_known_limits_and_strips_base64_images() -> 
     assert not inspect.isawaitable(decision)
     assert isinstance(decision, dict)
     assert decision["context_window_tokens"] > 0
-    assert decision["input_limit_tokens"] > 0
+    # ChatGPT context_window (272K) is already net of output; do not double-subtract 128K.
+    assert decision["input_limit_tokens"] == decision["context_window_tokens"] - min(
+        4096, max(1, decision["context_window_tokens"] // 16)
+    )
     assert decision["estimated_input_tokens"] < 1000
 
 

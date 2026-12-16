@@ -687,7 +687,12 @@ class ChatGPTProvider:
             if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
             else default_output
         )
-        allowance = max(1, context_window - output_reserve)
+        # ChatGPT Codex backend does not accept max_output_tokens on the wire and its
+        # advertised context_window (e.g. 272,000) is already the effective input window
+        # (net of the 128K output budget on 400K-total models). Subtract only a bounded
+        # safety buffer instead of double-subtracting 128K.
+        safety_margin = min(4096, max(1, context_window // 16))
+        allowance = max(1, context_window - safety_margin)
         sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
         serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         estimated = max(context_estimate, math.ceil(serialized / 3.0))
