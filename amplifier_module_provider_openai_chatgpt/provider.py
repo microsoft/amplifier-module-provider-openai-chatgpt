@@ -587,17 +587,44 @@ class ChatGPTProvider:
         return None
 
     @staticmethod
-    def _strip_media_for_budget(value: Any) -> Any:
-        if isinstance(value, dict):
-            btype = value.get("type")
-            if btype == "image" and isinstance(value.get("source"), dict):
-                return {"type": "image"}
-            if btype in {"image_url", "input_image"} and "image_url" in value:
-                return {"type": btype}
-            return {k: ChatGPTProvider._strip_media_for_budget(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [ChatGPTProvider._strip_media_for_budget(item) for item in value]
-        return value
+    def _strip_media_for_budget(dumped_request: Any) -> Any:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request
+        new_messages = []
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return {**dumped_request, "messages": new_messages} if changed else dumped_request
 
     def _model_limits_for(self, model_id: str | None) -> tuple[int, int] | None:
         if not model_id or model_id == LATEST_MODEL_SENTINEL:
@@ -628,7 +655,8 @@ class ChatGPTProvider:
             ):
                 return cw, mo
             return None
-        return self._known_model_limits()
+        # Never fall back to the default model's limits for an explicit unknown model.
+        return None
 
     def request_budget(
         self,
