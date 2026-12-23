@@ -683,7 +683,7 @@ async def test_default_gpt6_exact_account_ids_and_unknown_limits(provider, monke
 
 
 @pytest.mark.asyncio
-async def test_account_backed_62_supersession_is_default_only(provider, monkeypatch):
+async def test_default_list_models_keeps_all_gpt6_versions(provider, monkeypatch):
     returned = [
         "gpt-6-astra", "gpt-6-astra-fast", "gpt-6-sol", "gpt-6-sol-fast",
         "gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-6.1-terra", "gpt-6-luna",
@@ -700,8 +700,8 @@ async def test_account_backed_62_supersession_is_default_only(provider, monkeypa
         200, json={"models": entries}
     ))
     rows = await provider.list_models()
-    assert _ids(rows) == returned[6:-1]
-    assert _ids(await provider.list_models(filters=None)) == returned[6:-1]
+    assert _ids(rows) == returned[:-1]
+    assert _ids(await provider.list_models(filters=None)) == returned[:-1]
     assert _ids(await provider.list_models(filters={})) == returned
     assert _ids(await provider.list_models(filters={"include": ["gpt-6*"]})) == returned[:-1]
     assert _ids(await provider.list_models(filters={"include": ["gpt-6-astra"]})) == [returned[0]]
@@ -715,7 +715,6 @@ async def test_account_backed_62_supersession_is_default_only(provider, monkeypa
     assert by_id["gpt-6.2-sol"].capabilities == ["vision"]
     assert entries == original
     assert provider.get_model_list_info()["source"] == "provider-api"
-    # Even identical explicit configuration replaces the built-in policy.
     for selector, expected in [({}, returned), ({"include": ["gpt-6*"]}, returned[:-1])]:
         configured = ChatGPTProvider(
             {"auth_mode": provider.auth_mode, "model_filters": selector},
@@ -727,7 +726,7 @@ async def test_account_backed_62_supersession_is_default_only(provider, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("successor", ["gpt-6.2-astra", "gpt-6.2-sol"])
-async def test_only_eligible_successor_base_supersedes_on_each_fresh_call(
+async def test_only_eligible_successor_base_supersedes_latest_on_each_fresh_call(
     provider, monkeypatch, successor,
 ):
     old = "gpt-6-astra" if successor.endswith("astra") else "gpt-6.1-sol"
@@ -742,10 +741,19 @@ async def test_only_eligible_successor_base_supersedes_on_each_fresh_call(
     _install_transport(monkeypatch, lambda _: httpx.Response(
         200, json=payloads.pop(0)
     ) if payloads else httpx.Response(503, text="unavailable"))
-    assert _ids(await provider.list_models()) == [successor]
+
+    def latest_track_id():
+        tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+        return tracks.get("latest")
+
+    assert _ids(await provider.list_models()) == [old, old + "-fast", successor]
+    assert latest_track_id() == successor
     assert _ids(await provider.list_models()) == [old, old + "-fast", successor + "-fast"]
+    assert latest_track_id() == old
     assert _ids(await provider.list_models()) == [old, old + "-fast"]
+    assert latest_track_id() == old
     assert _ids(await provider.list_models()) == [old, old + "-fast"]
+    assert latest_track_id() == old
     assert await provider.list_models() == []
     with pytest.raises(llm_errors.ProviderUnavailableError):
         await provider.list_models()
@@ -763,6 +771,11 @@ async def test_codex_non_api_successor_does_not_supersede(monkeypatch, old, succ
         _entry(old), _entry(successor, supported_in_api=False),
     ]}))
     assert _ids(await provider.list_models()) == [old]
+    tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["latest"] == old
+    provider.default_model = "latest"
+    provider._models_cache = provider._resolved_default_model = None
+    assert await provider._resolve_default_model() == old
 
 
 @pytest.mark.asyncio
@@ -943,7 +956,9 @@ async def test_superseded_explicit_pin_still_reaches_same_wire_id(
         }) + "\n\n")
 
     _install_transport(monkeypatch, handle)
-    assert pin not in _ids(await provider.list_models())
+    assert pin in _ids(await provider.list_models())
+    tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["latest"] == "gpt-6.2-sol"
     await provider.complete(ChatRequest(messages=[Message(role="user", content="test")]))
     assert provider.default_model == pin
     assert [request.method for request in calls] == ["GET", "POST"]
@@ -1092,14 +1107,13 @@ async def test_63_supersession_requires_literal_eligible_base(provider, monkeypa
     else:
         entries.append(_entry("gpt-6.3-astra", visibility="hide"))
     _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": entries}))
-    expected = [*unaffected, "gpt-6.3-astra-fast", "gpt-6.3-astra"] if eligible else [
-        *old[2:], *unaffected, "gpt-6.3-astra-fast",
-    ]
-    assert _ids(await provider.list_models()) == expected
-    unfiltered = [*old, *unaffected, "gpt-6.3-astra-fast"]
+    expected = [*old, *unaffected, "gpt-6.3-astra-fast"]
     if eligible:
-        unfiltered.append("gpt-6.3-astra")
-    assert _ids(await provider.list_models(filters={})) == unfiltered
+        expected.append("gpt-6.3-astra")
+    assert _ids(await provider.list_models()) == expected
+    tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["latest"] == ("gpt-6.2-sol" if eligible else "gpt-6.2-astra")
+    assert _ids(await provider.list_models(filters={})) == expected
     assert _ids(await provider.list_models(filters={"include": old})) == old
     provider.default_model = "latest"
     provider._models_cache = provider._resolved_default_model = None
@@ -1114,10 +1128,59 @@ async def test_63_base_can_supersede_astra_without_62_in_catalog(provider, monke
     _install_transport(monkeypatch, lambda _: httpx.Response(200, json={"models": [
         _entry("gpt-6-astra"), _entry("gpt-6.3-astra"),
     ]}))
-    assert _ids(await provider.list_models()) == ["gpt-6.3-astra"]
+    assert _ids(await provider.list_models()) == ["gpt-6-astra", "gpt-6.3-astra"]
+    tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["latest"] == "gpt-6.3-astra"
     provider.default_model = "latest"
     provider._models_cache = provider._resolved_default_model = None
     assert await provider._resolve_default_model() == "gpt-6.3-astra"
+
+
+@pytest.mark.asyncio
+async def test_default_list_models_exposes_all_gpt6_versions_while_preserving_latest_and_family_tracks(
+    provider, monkeypatch,
+):
+    gpt6_versions = [
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    ]
+    returned = [*gpt6_versions, "gpt-5.4"]
+    _install_transport(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200, json={"models": [_entry(slug) for slug in returned]}
+        ),
+    )
+
+    listed = await provider.list_models()
+    assert _ids(listed) == gpt6_versions
+
+    info = provider.get_model_list_info()
+    assert info["default_filters"] == {
+        "include": ["gpt-6*"],
+        "exclude": [],
+        "hide_dated": False,
+    }
+    tracks = {track["id"]: track["resolved_model"] for track in info["family_tracks"]}
+    assert tracks == {
+        "latest": "gpt-6.3-astra",
+        "gpt-*-astra": "gpt-6.3-astra",
+        "gpt-*-sol": "gpt-6.2-sol",
+        "gpt-*-luna": "gpt-6-luna",
+    }
+
+    provider.default_model = "latest"
+    provider._models_cache = provider._resolved_default_model = None
+    assert await provider._resolve_default_model() == "gpt-6.3-astra"
+    assert await provider._resolve_model_pattern("gpt-*-astra") == "gpt-6.3-astra"
+    assert await provider._resolve_model_pattern("gpt-*-sol") == "gpt-6.2-sol"
+    assert await provider._resolve_model_pattern("gpt-*-luna") == "gpt-6-luna"
 
 
 # Common conformance vectors from OpenAI PR141, commit 38b7b26.
