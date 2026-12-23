@@ -978,13 +978,18 @@ async def test_63_account_metadata_survives_conversion_without_api_assumptions(
     assert row.max_output_tokens == 0
     assert row.capabilities == ["vision", "reasoning"]
     assert row.defaults == {"reasoning_effort": "low"}
-    choices = provider.get_model_list_info()["request_reasoning_efforts"]
-    assert choices == {"gpt-6.3-astra": efforts}
-    choices["gpt-6.3-astra"].clear()
-    row.defaults["reasoning_effort"] = "high"
-    assert provider.get_model_list_info()["request_reasoning_efforts"] == {
+    expected_choices = {
         "gpt-6.3-astra": efforts,
+        "latest": efforts,
+        "gpt-*-astra": efforts,
     }
+    choices = provider.get_model_list_info()["request_reasoning_efforts"]
+    assert choices == expected_choices
+    choices["gpt-6.3-astra"].clear()
+    choices["latest"].clear()
+    choices["gpt-*-astra"].clear()
+    row.defaults["reasoning_effort"] = "high"
+    assert provider.get_model_list_info()["request_reasoning_efforts"] == expected_choices
     assert astra == original
     # No public API limit, price or availability added to the legacy fallback.
     assert not any("6.3" in entry["slug"] for entry in models.FALLBACK_MODELS)
@@ -1016,8 +1021,15 @@ async def test_discovery_never_advertises_validator_rejected_none(
     assert _ids(rows) == [model]
     assert rows[0].defaults == {}  # Do not invent a replacement default.
     assert rows[0].capabilities == (["reasoning"] if expected else [])
+    expected_choices: dict[str, list[str]] = {}
+    if expected:
+        expected_choices = {model: expected, "latest": expected}
+        if model.endswith("-astra"):
+            expected_choices["gpt-*-astra"] = expected
+        elif model.endswith("-sol"):
+            expected_choices["gpt-*-sol"] = expected
     choices = provider.get_model_list_info()["request_reasoning_efforts"]
-    assert choices == ({model: expected} if expected else {})
+    assert choices == expected_choices
     # Each advertised choice really passes local payload validation.
     for effort in choices.get(model, []):
         payload = provider._build_payload(ChatRequest(
@@ -1033,7 +1045,7 @@ async def test_discovery_never_advertises_validator_rejected_none(
     assert entry == original
     if expected:
         choices[model].append("none")
-        assert provider.get_model_list_info()["request_reasoning_efforts"] == {model: expected}
+        assert provider.get_model_list_info()["request_reasoning_efforts"] == expected_choices
 
 
 @pytest.mark.asyncio
@@ -1047,7 +1059,7 @@ async def test_reasoning_metadata_is_bound_to_observation_account_and_freshness(
     rows = await provider.list_models(filters={})
     assert rows[0].capabilities == ["reasoning"]
     assert rows[0].defaults == {"reasoning_effort": "high"}
-    expected = {"account-specific-slug": ["high"]}
+    expected = {"account-specific-slug": ["high"], "latest": ["high"]}
     assert provider.get_model_list_info()["request_reasoning_efforts"] == expected
     provider._tokens["account_id"] = "another-account"
     assert provider.get_model_list_info()["request_reasoning_efforts"] == {}
@@ -1160,6 +1172,7 @@ async def test_config_and_metadata_are_immutable_snapshots(monkeypatch, provider
     assert set(info) == {
         "version", "source", "filters_keyword", "filters_schema",
         "default_filters", "unfiltered", "override", "request_reasoning_efforts",
+        "family_tracks",
     }
     assert info["version"] == 1 and info["source"] == "provider-api"
     assert info["filters_keyword"] == "filters" and info["override"] == "replace"
@@ -1172,6 +1185,7 @@ async def test_config_and_metadata_are_immutable_snapshots(monkeypatch, provider
     p.config["model_filters"]["exclude"].append("*")
     info["default_filters"]["include"].clear()
     info["filters_schema"]["properties"].clear()
+    info["family_tracks"].clear()
     returned = ["gpt-5.4", "gpt-5.4-2026-10-01", "gpt-6-sol", "future"]
     _install_transport(monkeypatch, lambda _: httpx.Response(
         200, json={"models": [_entry(slug) for slug in returned]}

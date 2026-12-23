@@ -339,7 +339,8 @@ def to_model_infos(
     for entry in entries:
         slug: str = entry["slug"]
         display_name: str = entry.get("display_name") or slug
-        context_window: int = entry.get("context_window", 0)
+        raw_context_window = entry.get("context_window")
+        context_window: int = 0 if raw_context_window is None else raw_context_window
         raw_max_output_tokens = entry.get("max_output_tokens")
         max_output_tokens = (
             raw_max_output_tokens

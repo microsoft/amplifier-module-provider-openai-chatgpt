@@ -1,9 +1,96 @@
 """Provider-local selectors, following OpenAI's canonical listing contract."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from fnmatch import fnmatchcase
+
+
+_GLOB_META = ("*", "?", "[")
+_DATE_SUFFIX_RE = re.compile(r"-(\d{4})-(\d{2})-(\d{2})$")
+_VERSION_RE = re.compile(r"(?:^|-)(\d+)(?:\.(\d+))?(?=-|$)")
+_O_SERIES_VERSION_RE = re.compile(r"(?:^|-)o(\d+)(?:\.(\d+))?(?=-|$)")
+_PRERELEASE_TAGS = ("preview", "alpha", "beta")
+
+
+def is_model_pattern(model_id: str) -> bool:
+    """Return True when ``model_id`` contains glob wildcard characters."""
+    return isinstance(model_id, str) and any(ch in model_id for ch in _GLOB_META)
+
+
+def _split_date_suffix(model_id: str) -> tuple[str, str]:
+    """Separate a valid trailing ``-YYYY-MM-DD`` calendar date suffix."""
+    match = _DATE_SUFFIX_RE.search(model_id)
+    if match is None:
+        return model_id, ""
+    year, month, day = (int(part) for part in match.groups())
+    try:
+        date(year, month, day)
+    except ValueError:
+        return model_id, ""
+    return model_id[: match.start()], f"{year:04d}{month:02d}{day:02d}"
+
+
+def _extract_version(base_id: str) -> tuple[int, int]:
+    """Extract numeric ``(major, minor)`` version from a dateless lowercase ID."""
+    match = _VERSION_RE.search(base_id) or _O_SERIES_VERSION_RE.search(base_id)
+    if match is None:
+        return (0, 0)
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return (major, minor)
+
+
+def _is_prerelease(base_id: str) -> bool:
+    """Return True if any hyphen-separated token indicates preview/alpha/beta."""
+    for token in base_id.split("-"):
+        for tag in _PRERELEASE_TAGS:
+            if token == tag or (token.startswith(tag) and token[len(tag) :].isdigit()):
+                return True
+    return False
+
+
+def _pattern_match_rank(model_id: str) -> tuple:
+    """Deterministic ranking key for glob pattern matches.
+
+    Prefers:
+      1. Stable releases over preview/alpha/beta
+      2. Highest numeric ``(major, minor)`` version
+      3. Undated canonical IDs over dated ``-YYYY-MM-DD`` snapshots (and newer
+         dates over older dates when only dated snapshots exist)
+      4. Shorter canonical IDs, then lexicographical tie-breaker
+    """
+    lowered = model_id.casefold()
+    base, snapshot = _split_date_suffix(lowered)
+    return (
+        not _is_prerelease(base),
+        _extract_version(base),
+        snapshot == "",
+        snapshot,
+        -len(model_id),
+        model_id,
+    )
+
+
+def resolve_model_pattern(
+    pattern: str, available_models: Sequence[str]
+) -> str | None:
+    """Select the highest-ranked concrete model ID matching glob ``pattern``."""
+    if not isinstance(pattern, str) or not pattern.strip():
+        return None
+    pattern_folded = pattern.casefold()
+    matches = [
+        candidate
+        for candidate in available_models
+        if isinstance(candidate, str)
+        and candidate
+        and not is_model_pattern(candidate)
+        and fnmatchcase(candidate.casefold(), pattern_folded)
+    ]
+    if not matches:
+        return None
+    return max(matches, key=_pattern_match_rank)
 
 
 # Recommendation policy, not aliases or entitlement: only a literal eligible
