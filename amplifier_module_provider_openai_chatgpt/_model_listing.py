@@ -55,8 +55,8 @@ def _pattern_match_rank(model_id: str) -> tuple:
     """Deterministic ranking key for glob pattern matches.
 
     Prefers:
-      1. Highest numeric ``(major, minor)`` version
-      2. Stable releases over preview/alpha/beta
+      1. Stable releases over preview/alpha/beta
+      2. Highest numeric ``(major, minor)`` version
       3. Undated canonical IDs over dated ``-YYYY-MM-DD`` snapshots (and newer
          dates over older dates when only dated snapshots exist)
       4. Shorter canonical IDs, then lexicographical tie-breaker
@@ -64,8 +64,8 @@ def _pattern_match_rank(model_id: str) -> tuple:
     lowered = model_id.casefold()
     base, snapshot = _split_date_suffix(lowered)
     return (
-        _extract_version(base),
         not _is_prerelease(base),
+        _extract_version(base),
         snapshot == "",
         snapshot,
         -len(model_id),

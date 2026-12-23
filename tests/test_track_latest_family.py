@@ -196,6 +196,31 @@ class TestPatternMatchingAndRanking:
             == "gpt-6.3-astra"
         )
 
+    def test_ranks_stable_over_higher_version_prerelease(self):
+        # A higher-version prerelease must NEVER outrank a stable release.
+        assert (
+            resolve_model_pattern(
+                "gpt-*-astra*",
+                ["gpt-6.3-astra", "gpt-6.4-astra-preview", "gpt-7-astra-alpha"],
+            )
+            == "gpt-6.3-astra"
+        )
+        assert (
+            resolve_model_pattern(
+                "gpt-*-astra",
+                ["gpt-6.3-astra", "gpt-6.4-preview-astra", "gpt-7-beta-astra"],
+            )
+            == "gpt-6.3-astra"
+        )
+        # When only prereleases exist, the higher numeric version still wins.
+        assert (
+            resolve_model_pattern(
+                "gpt-*-astra*",
+                ["gpt-6.3-astra-preview", "gpt-6.4-astra-preview"],
+            )
+            == "gpt-6.4-astra-preview"
+        )
+
     def test_ranks_undated_over_dated_and_newer_date_over_older(self):
         dated_only = [
             "gpt-6.3-astra-2026-10-01",
@@ -829,3 +854,437 @@ class TestRuntimeResolutionAndPinning:
             is None
         )
         httpx.AsyncClient.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pattern_resolution_consistent_before_and_after_list_models_including_fast(
+        self, monkeypatch
+    ):
+        entries = [
+            _entry("gpt-6.2-sol", additional_speed_tiers=["fast"]),
+            _entry("gpt-6.3-astra", additional_speed_tiers=["fast"]),
+        ]
+        _install_transport(
+            monkeypatch, lambda _: httpx.Response(200, json={"models": entries})
+        )
+
+        # Without list_models() first (resolves via _get_catalog_outcome live fetch).
+        p_direct = _make_provider(CODEX_MODE)
+        assert await p_direct._resolve_model_pattern("gpt-*-sol-fast") == "gpt-6.2-sol-fast"
+        assert await p_direct._resolve_model_pattern("gpt-*-sol") == "gpt-6.2-sol"
+
+        # With list_models() first (resolves via live discovery): identical results,
+        # while list_models() itself still returns only literal slugs and base tracks
+        # exclude -fast.
+        p_after = _make_provider(CODEX_MODE)
+        listed = await p_after.list_models()
+        assert [m.id for m in listed] == ["gpt-6.2-sol", "gpt-6.3-astra"]
+        assert await p_after._resolve_model_pattern("gpt-*-sol-fast") == "gpt-6.2-sol-fast"
+        assert await p_after._resolve_model_pattern("gpt-*-sol") == "gpt-6.2-sol"
+        tracks = {t["id"]: t["resolved_model"] for t in p_after.get_model_list_info()["family_tracks"]}
+        assert tracks["gpt-*-sol"] == "gpt-6.2-sol"
+        assert tracks["gpt-*-astra"] == "gpt-6.3-astra"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    @pytest.mark.parametrize("pattern", ["gpt-*-sol", "gpt-*-astra", "latest"])
+    async def test_direct_completion_against_http_200_empty_catalog_fails_closed(
+        self, monkeypatch, mode, pattern
+    ):
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, json={"models": []})
+            raise AssertionError("Empty live catalog must NEVER send a POST")
+
+        requests = _install_transport(monkeypatch, handle)
+        p = _make_provider(mode, default_model=pattern)
+
+        with pytest.raises(llm_errors.InvalidRequestError) as exc_info:
+            await p.complete(ChatRequest(messages=[Message(role="user", content="hi")]))
+
+        err = exc_info.value
+        assert err.retryable is False
+        assert err.status_code == 400
+        assert err.provider == "openai-chatgpt"
+        assert [r.method for r in requests] == ["GET"]
+        assert p._resolved_default_model is None
+        assert p._resolved_model_patterns == {}
+
+    @pytest.mark.asyncio
+    async def test_transient_models_outage_codex_does_not_pin_and_unmatched_is_retryable(
+        self, monkeypatch
+    ):
+        # 1. Unmatched pattern (gpt-*-astra) on 503 outage -> retryable ProviderUnavailableError
+        # (never a non-retryable 400 InvalidRequestError) and never pins anything.
+        catalog_responses: list[httpx.Response] = [
+            httpx.Response(503, json={"detail": "temporarily unavailable"}),
+            httpx.Response(200, json={"models": [_entry("gpt-6.3-astra")]}),
+        ]
+        sent_models: list[str] = []
+
+        def handle_astra(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return catalog_responses.pop(0)
+            body = json.loads(request.content)
+            sent_models.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle_astra)
+        p_astra = _make_provider(CODEX_MODE, default_model="gpt-*-astra")
+
+        with pytest.raises(llm_errors.ProviderUnavailableError) as exc_info:
+            await p_astra.complete(ChatRequest(messages=[Message(role="user", content="first")]))
+        assert exc_info.value.retryable is True
+        assert p_astra._models_cache is None
+        assert p_astra._resolved_default_model is None
+        assert p_astra._resolved_model_patterns == {}
+
+        # Once /models recovers, the next call resolves and pins the live Astra model.
+        await p_astra.complete(ChatRequest(messages=[Message(role="user", content="second")]))
+        assert sent_models == ["gpt-6.3-astra"]
+        assert p_astra._resolved_default_model == "gpt-6.3-astra"
+
+        # 2. Matching fallback pattern (gpt-*-sol) on network outage: uses temporary
+        # fallback WITHOUT pinning, then pins live gpt-6.2-sol once /models recovers.
+        sol_attempts = 0
+        sol_sent: list[str] = []
+
+        def handle_sol(request: httpx.Request) -> httpx.Response:
+            nonlocal sol_attempts
+            if request.method == "GET":
+                sol_attempts += 1
+                if sol_attempts == 1:
+                    raise httpx.ConnectError("transient outage", request=request)
+                return httpx.Response(200, json={"models": [_entry("gpt-6.2-sol")]})
+            body = json.loads(request.content)
+            sol_sent.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle_sol)
+        p_sol = _make_provider(CODEX_MODE, default_model="gpt-*-sol")
+
+        await p_sol.complete(ChatRequest(messages=[Message(role="user", content="during outage")]))
+        assert sol_sent == ["gpt-6.1-sol"]
+        assert p_sol._models_cache is None
+        assert p_sol._resolved_default_model is None
+        assert p_sol._resolved_model_patterns == {}
+
+        await p_sol.complete(ChatRequest(messages=[Message(role="user", content="after recovery")]))
+        assert sol_sent == ["gpt-6.1-sol", "gpt-6.2-sol"]
+        assert p_sol._resolved_default_model == "gpt-6.2-sol"
+        assert p_sol._resolved_model_patterns["gpt-*-sol"] == "gpt-6.2-sol"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    async def test_live_discovery_limits_override_static_and_unresolved_glob_omits_get_info_limits(
+        self, monkeypatch, mode
+    ):
+        # Before discovery or pinning, get_info() omits guessed static limits for an
+        # unresolved glob default_model in BOTH Codex and Plan modes.
+        p = _make_provider(mode, default_model="gpt-*-sol")
+        before = p.get_info().defaults
+        assert "context_window" not in before
+        assert "max_output_tokens" not in before
+
+        # Live discovery returns limits differing from static FALLBACK_MODELS (272K / 128K).
+        _install_transport(
+            monkeypatch,
+            lambda _: httpx.Response(
+                200,
+                json={
+                    "models": [
+                        _entry(
+                            "gpt-6.1-sol",
+                            context_window=512_000,
+                            max_output_tokens=64_000,
+                        ),
+                    ]
+                },
+            ),
+        )
+        await p.list_models()
+
+        after = p.get_info().defaults
+        assert after["context_window"] == 512_000
+        assert after["max_output_tokens"] == 64_000
+
+        budget = p.request_budget(
+            ChatRequest(messages=[Message(role="user", content="hi")]),
+            context_estimate=100,
+        )
+        assert budget is not None
+        assert budget["context_window_tokens"] == 512_000
+        assert budget["max_output_tokens"] == 64_000
+
+        # Concrete default_model also picks up fresher live-discovered limits.
+        p_concrete = _make_provider(mode, default_model="gpt-6.1-sol")
+        await p_concrete.list_models()
+        assert p_concrete.get_info().defaults["context_window"] == 512_000
+        assert p_concrete.get_info().defaults["max_output_tokens"] == 64_000
+        concrete_budget = p_concrete.request_budget(
+            ChatRequest(messages=[Message(role="user", content="hi")]),
+            context_estimate=100,
+        )
+        assert concrete_budget is not None
+        assert concrete_budget["context_window_tokens"] == 512_000
+        assert concrete_budget["max_output_tokens"] == 64_000
+
+    @pytest.mark.asyncio
+    async def test_request_budget_per_request_latest_with_concrete_default(
+        self, monkeypatch
+    ):
+        entries = [
+            _entry("gpt-6.3-astra", context_window=500_000, max_output_tokens=64_000),
+            _entry("gpt-5.4", context_window=272_000, max_output_tokens=128_000),
+        ]
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, json={"models": entries})
+            body = json.loads(request.content)
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(CODEX_MODE, default_model="gpt-5.4")
+
+        req_latest = ChatRequest(
+            messages=[Message(role="user", content="hi")], model="latest"
+        )
+        # Before "latest" is pinned, must return None -- NEVER the concrete default's 272K!
+        assert p.request_budget(req_latest, context_estimate=100) is None
+        # Default request still reports gpt-5.4's limits.
+        default_budget = p.request_budget(
+            ChatRequest(messages=[Message(role="user", content="hi")]),
+            context_estimate=100,
+        )
+        assert default_budget is not None
+        assert default_budget["context_window_tokens"] == 272_000
+
+        # Resolve and pin per-request "latest" via complete().
+        await p.complete(req_latest)
+        assert p._resolved_model_patterns["latest"] == "gpt-6.3-astra"
+        assert p._resolved_default_model is None
+
+        # Now request_budget(model="latest") uses the pinned target's live limits (500K / 64K).
+        latest_budget = p.request_budget(req_latest, context_estimate=100)
+        assert latest_budget is not None
+        assert latest_budget["context_window_tokens"] == 500_000
+        assert latest_budget["max_output_tokens"] == 64_000
+
+    @pytest.mark.asyncio
+    async def test_extra_request_params_model_fast_glob_normalizes_and_aligns_hooks(
+        self, monkeypatch
+    ):
+        sent_bodies: list[dict] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            _entry("gpt-6.3-astra", additional_speed_tiers=["fast"]),
+                        ]
+                    },
+                )
+            body = json.loads(request.content)
+            sent_bodies.append(body)
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+        # Unused unmatched default glob must NOT fail when extra_request_params["model"] wins.
+        p = _make_provider(
+            CODEX_MODE,
+            default_model="gpt-*-nonexistent",
+            extra_config={"extra_request_params": {"model": "gpt-*-astra-fast"}},
+        )
+
+        await p.complete(ChatRequest(messages=[Message(role="user", content="fast")]))
+
+        assert len(sent_bodies) == 1
+        assert sent_bodies[0]["model"] == "gpt-6.3-astra"
+        assert sent_bodies[0]["service_tier"] == "priority"
+
+        emitted = [
+            (call.args[0], call.args[1])
+            for call in p._coordinator.hooks.emit.await_args_list
+        ]
+        req_events = [data for name, data in emitted if name == "llm:request"]
+        resp_events = [data for name, data in emitted if name == "llm:response"]
+        assert [ev["model"] for ev in req_events] == ["gpt-6.3-astra"]
+        assert [ev["model"] for ev in resp_events] == ["gpt-6.3-astra"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    async def test_concrete_extra_request_params_model_succeeds_with_unmatched_default_glob(
+        self, monkeypatch, mode
+    ):
+        sent_models: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST", "Concrete extra model must not fetch /models"
+            body = json.loads(request.content)
+            sent_models.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        requests = _install_transport(monkeypatch, handle)
+        p = _make_provider(
+            mode,
+            default_model="gpt-*-nonexistent",
+            extra_config={"extra_request_params": {"model": "gpt-6.3-astra"}},
+        )
+        await p.complete(ChatRequest(messages=[Message(role="user", content="hi")]))
+        assert sent_models == ["gpt-6.3-astra"]
+        assert [r.method for r in requests] == ["POST"]
+
+    @pytest.mark.asyncio
+    async def test_login_clears_pins_and_discards_in_flight_pre_login_catalog_and_discovery(
+        self, monkeypatch
+    ):
+        # 1. Established pins cleared by login().
+        acct1_catalog = [_entry("gpt-6.2-astra")]
+        acct2_catalog = [_entry("gpt-6.3-astra")]
+        sent_models: list[str] = []
+
+        def handle_seq(request: httpx.Request) -> httpx.Response:
+            auth_header = request.headers.get("authorization", "")
+            if request.method == "GET":
+                models = acct2_catalog if "acct-2" in auth_header else acct1_catalog
+                return httpx.Response(200, json={"models": models})
+            body = json.loads(request.content)
+            sent_models.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle_seq)
+        monkeypatch.setattr(provider_module, "load_tokens", Mock(return_value=None))
+        monkeypatch.setattr(
+            provider_module,
+            "oauth_login",
+            AsyncMock(return_value=_tokens(CODEX_MODE, account="acct-2")),
+        )
+
+        p = _make_provider(CODEX_MODE, default_model="gpt-*-astra")
+        await p.complete(ChatRequest(messages=[Message(role="user", content="acct1")]))
+        assert p._resolved_default_model == "gpt-6.2-astra"
+        assert p._resolved_model_patterns == {"gpt-*-astra": "gpt-6.2-astra"}
+
+        await p.login()
+        assert p._resolved_default_model is None
+        assert p._resolved_model_patterns == {}
+        assert p._models_cache is None
+        assert p._discovered_models is None
+
+        await p.complete(ChatRequest(messages=[Message(role="user", content="acct2")]))
+        assert sent_models == ["gpt-6.2-astra", "gpt-6.3-astra"]
+        assert p._resolved_default_model == "gpt-6.3-astra"
+
+        # 2. login() racing with an in-flight catalog fetch / pattern resolution AND
+        #    in-flight list_models(): stale pre-login results must NEVER poison post-login state.
+        in_flight_acct1 = 0
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handle_race(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight_acct1
+            auth_header = request.headers.get("authorization", "")
+            if request.method == "GET" and "acct-1" in auth_header:
+                in_flight_acct1 += 1
+                if in_flight_acct1 == 2:
+                    both_started.set()
+                await release.wait()
+                return httpx.Response(200, json={"models": [_entry("gpt-6.2-astra")]})
+            if request.method == "GET":
+                return httpx.Response(200, json={"models": [_entry("gpt-6.3-astra")]})
+            body = json.loads(request.content)
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle_race)
+        p_race = _make_provider(CODEX_MODE, default_model="gpt-*-astra")
+
+        resolve_task = asyncio.create_task(p_race._resolve_default_model())
+        list_task = asyncio.create_task(p_race.list_models())
+        await both_started.wait()
+
+        # Login switches to acct-2 while both acct-1 fetches are in flight.
+        await p_race.login()
+
+        # Release both stale acct-1 responses.
+        release.set()
+        await asyncio.gather(resolve_task, list_task)
+
+        # Neither cache, discovery snapshot, nor session pin was polluted by acct-1.
+        assert p_race._models_cache is None
+        assert p_race._discovered_models is None
+        assert p_race._resolved_default_model is None
+        assert p_race._resolved_model_patterns == {}
+
+        # Post-login resolution fetches acct-2's live catalog and pins gpt-6.3-astra.
+        assert await p_race._resolve_default_model() == "gpt-6.3-astra"
+        assert p_race._resolved_default_model == "gpt-6.3-astra"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    @pytest.mark.parametrize("source", ["default", "request", "options"])
+    async def test_media_guard_refuses_unresolved_glob_pattern(self, mode, source):
+        witness = SimpleNamespace(version=1, validate=Mock(return_value={"valid": True}))
+        p = _make_provider(
+            mode,
+            default_model="gpt-*-astra" if source == "default" else "gpt-6.1-sol",
+        )
+        p._coordinator = SimpleNamespace(
+            hooks=SimpleNamespace(emit=AsyncMock()),
+            get_capability=lambda ns: witness if ns == "experimental.media.v1" else None,
+        )
+        req = ChatRequest(
+            messages=[
+                Message(
+                    role="user",
+                    content="look",
+                    metadata={"experimental.media.v1": {"refs": []}},
+                )
+            ],
+            model="gpt-*-astra" if source == "request" else None,
+        )
+        kwargs = (
+            {"request_options": {"model": "gpt-*-astra"}} if source == "options" else {}
+        )
+
+        with pytest.raises(llm_errors.InvalidRequestError) as exc_info:
+            await p.complete(req, **kwargs)
+
+        assert exc_info.value.retryable is False
+        witness.validate.assert_not_called()
+        httpx.AsyncClient.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    async def test_media_guard_concrete_override_succeeds_with_unmatched_default_glob(
+        self, monkeypatch, mode
+    ):
+        witness = SimpleNamespace(version=1, validate=Mock(return_value={"valid": True}))
+        sent_models: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST", "Concrete media override must not fetch /models"
+            body = json.loads(request.content)
+            sent_models.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(mode, default_model="gpt-*-nonexistent")
+        p._coordinator = SimpleNamespace(
+            hooks=SimpleNamespace(emit=AsyncMock()),
+            get_capability=lambda ns: witness if ns == "experimental.media.v1" else None,
+        )
+        req = ChatRequest(
+            messages=[
+                Message(
+                    role="user",
+                    content="look",
+                    metadata={"experimental.media.v1": {"refs": []}},
+                )
+            ],
+            model="gpt-6.1-sol",
+        )
+        await p.complete(req, request_options={"model": "gpt-6.1-sol"})
+        assert sent_models == ["gpt-6.1-sol"]
+        assert witness.validate.call_count >= 1

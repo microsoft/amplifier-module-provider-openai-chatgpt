@@ -17,6 +17,7 @@ import math
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -417,6 +418,15 @@ def _tool_strict(tool: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _CatalogOutcome:
+    """Catalog lookup result distinguishing live-empty catalogs from outages."""
+
+    models: list[ModelInfo]
+    source: str
+    error: Exception | None = None
+
+
 class ChatGPTProvider:
     """Amplifier provider for ChatGPT subscription API (OAuth-authenticated)."""
 
@@ -546,17 +556,24 @@ class ChatGPTProvider:
         )
         self._media_catalog: tuple[float, tuple, dict[str, bool]] | None = None
         self._reasoning_catalog: tuple[float, tuple, dict[str, tuple[str, ...]]] | None = None
-        self._discovered_models: tuple[float, tuple, tuple[str, ...]] | None = None
+        self._discovered_models: tuple[float, tuple, tuple[ModelInfo, ...]] | None = None
         self._models_cache: tuple[float, list[ModelInfo]] | None = None
+        self._models_cache_account: tuple[float, tuple] | None = None
         self._models_lock = asyncio.Lock()
+
+        # Monotonic generations invalidate stale in-flight discovery/catalog/pin
+        # writes when login() or an account switch occurs concurrently.
+        self._auth_generation: int = 0
+        self._discovery_generation: int = 0
 
         # "latest" and glob-pattern resolution caches: held for the provider
         # instance's lifetime so resolved tracks stay session-pinned (see
-        # _resolve_default_model() and _resolve_model_pattern()).
+        # _resolve_default_model(), _resolve_latest_model(), and
+        # _resolve_model_pattern()).
         self._resolved_default_model: str | None = None
         self._default_model_lock = asyncio.Lock()
         self._resolved_model_patterns: dict[str, str] = {}
-        self._pattern_resolution_lock = asyncio.Lock()
+        self._pattern_resolution_lock = self._default_model_lock
 
         # No persistent client — httpx.AsyncClient is created per-request in complete().
         # This is intentional: token refresh may change headers between calls.
@@ -565,41 +582,54 @@ class ChatGPTProvider:
     # Provider Protocol
     # ------------------------------------------------------------------
 
-    def _known_model_limits(self) -> tuple[int, int] | None:
-        """Return valid planning limits for the selected known model.
-
-        This accessor is intentionally synchronous and consults only the
-        in-memory catalog cache or the built-in fallback catalog. It never
-        authenticates or fetches a catalog merely to answer ``get_info()``.
-        A model with either limit absent, non-positive, or boolean remains
-        unknown rather than being represented by a provider-wide default.
-        """
-        model_id = self._resolved_default_model or self.default_model
-        if model_id == LATEST_MODEL_SENTINEL:
+    def _usable_models_cache(
+        self, *, require_fresh: bool = False
+    ) -> tuple[float, list[ModelInfo]] | None:
+        if self._models_cache is None:
             return None
-        models = (
-            self._models_cache[1]
-            if self._models_cache is not None
-            else (
-                []
-                if self.auth_mode == plan_auth.MODE
-                else to_model_infos(FALLBACK_MODELS)
-            )
-        )
-        if is_model_pattern(model_id):
-            pinned = self._resolved_model_patterns.get(model_id)
-            if pinned is not None:
-                model_id = pinned
-            else:
-                resolved = resolve_model_pattern(model_id, [m.id for m in models])
-                if resolved is None:
-                    return None
-                model_id = resolved
-        if self.auth_mode != plan_auth.MODE and model_id.endswith("-fast"):
-            model_id = model_id.removesuffix("-fast")
+        cached_at, models = self._models_cache
+        if (
+            self._models_cache_account is not None
+            and self._models_cache_account[0] == cached_at
+            and self._models_cache_account[1] != self._media_account()
+        ):
+            return None
+        if require_fresh and time.monotonic() - cached_at >= self._models_cache_ttl:
+            return None
+        return cached_at, models
 
+    def _known_catalog_models(self) -> tuple[Sequence[ModelInfo], bool]:
+        """Return synchronous in-memory catalog models and whether they are live."""
+        live_discovered = self._live_discovered_models()
+        cached = self._usable_models_cache()
+        if live_discovered is not None:
+            if (
+                cached is not None
+                and self._discovered_models is not None
+                and cached[0] > self._discovered_models[0]
+            ):
+                return cached[1], True
+            return live_discovered, True
+        if cached is not None:
+            return cached[1], True
+        if self.auth_mode == plan_auth.MODE:
+            return (), False
+        return to_model_infos(FALLBACK_MODELS), False
+
+    def _pinned_latest(self) -> str | None:
+        """Return the pinned target for ``"latest"`` without leaking a concrete default."""
+        if self.default_model == LATEST_MODEL_SENTINEL:
+            return self._resolved_default_model
+        return self._resolved_model_patterns.get(LATEST_MODEL_SENTINEL)
+
+    def _lookup_concrete_limits(
+        self, model_id: str, models: Sequence[ModelInfo]
+    ) -> tuple[int, int] | None:
+        lookup = model_id
+        if self.auth_mode != plan_auth.MODE and lookup.endswith("-fast"):
+            lookup = lookup.removesuffix("-fast")
         for model in models:
-            if model.id != model_id:
+            if model.id != lookup:
                 continue
             context_window = model.context_window
             max_output_tokens = model.max_output_tokens
@@ -614,6 +644,38 @@ class ChatGPTProvider:
                 return context_window, max_output_tokens
             return None
         return None
+
+    def _select_model_spec(
+        self, request: ChatRequest, options: Mapping[str, Any]
+    ) -> tuple[str, bool]:
+        """Return ``(winning_model_spec, used_default_model)`` in precedence order.
+
+        Precedence: ``extra_request_params["model"]`` > ``request.model`` >
+        ``kwargs["model"]`` / ``request_options["model"]`` > ``self.default_model``.
+        """
+        extra_model = self.extra_request_params.get("model")
+        if isinstance(extra_model, str) and extra_model:
+            return extra_model, False
+        if isinstance(request.model, str) and request.model:
+            return request.model, False
+        opt_model = options.get("model")
+        if isinstance(opt_model, str) and opt_model:
+            return opt_model, False
+        return self.default_model, True
+
+    def _known_model_limits(self) -> tuple[int, int] | None:
+        """Return valid planning limits for the selected known model.
+
+        This accessor is intentionally synchronous and consults only the
+        in-memory live discovery / catalog cache or the built-in fallback
+        catalog. It never authenticates or fetches a catalog merely to answer
+        ``get_info()``. Unresolved ``"latest"`` and unresolved globs (not yet
+        pinned and not live-discovered) omit guessed static limits. A model
+        with either limit absent, non-positive, or boolean remains unknown
+        rather than being represented by a provider-wide default.
+        """
+        model_id = self._resolved_default_model or self.default_model
+        return self._model_limits_for(model_id, allow_unpinned_static_pattern=False)
 
     @staticmethod
     def _strip_media_for_budget(dumped_request: Any) -> Any:
@@ -655,46 +717,36 @@ class ChatGPTProvider:
                 new_messages.append(msg)
         return {**dumped_request, "messages": new_messages} if changed else dumped_request
 
-    def _model_limits_for(self, model_id: str | None) -> tuple[int, int] | None:
-        if not model_id or model_id == LATEST_MODEL_SENTINEL:
+    def _model_limits_for(
+        self,
+        model_id: str | None,
+        *,
+        allow_unpinned_static_pattern: bool = True,
+    ) -> tuple[int, int] | None:
+        if not model_id:
             return self._known_model_limits()
+        models, is_live = self._known_catalog_models()
         lookup = model_id
-        models = (
-            self._models_cache[1]
-            if self._models_cache is not None
-            else (
-                []
-                if self.auth_mode == plan_auth.MODE
-                else to_model_infos(FALLBACK_MODELS)
-            )
-        )
-        if is_model_pattern(lookup):
+        if lookup == LATEST_MODEL_SENTINEL:
+            pinned = self._pinned_latest()
+            if pinned is None:
+                return None
+            lookup = pinned
+        elif is_model_pattern(lookup):
             pinned = self._resolved_model_patterns.get(lookup)
+            if pinned is None and lookup == self.default_model:
+                pinned = self._resolved_default_model
             if pinned is not None:
                 lookup = pinned
-            else:
+            elif is_live or allow_unpinned_static_pattern:
                 resolved = resolve_model_pattern(lookup, [m.id for m in models])
                 if resolved is None:
                     return None
                 lookup = resolved
-        if self.auth_mode != plan_auth.MODE and lookup.endswith("-fast"):
-            lookup = lookup.removesuffix("-fast")
-        for model in models:
-            if model.id != lookup:
-                continue
-            cw, mo = model.context_window, model.max_output_tokens
-            if (
-                isinstance(cw, int)
-                and not isinstance(cw, bool)
-                and cw > 0
-                and isinstance(mo, int)
-                and not isinstance(mo, bool)
-                and mo > 0
-            ):
-                return cw, mo
-            return None
+            else:
+                return None
         # Never fall back to the default model's limits for an explicit unknown model.
-        return None
+        return self._lookup_concrete_limits(lookup, models)
 
     def request_budget(
         self,
@@ -713,9 +765,16 @@ class ChatGPTProvider:
         if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
             raise ValueError("context_estimate must be a nonnegative integer")
         options: dict[str, Any] = dict(request_options or {})
-        options.update(kwargs)
-        model_id = request.model or options.get("model") or self._resolved_default_model or self.default_model
-        limits = self._model_limits_for(model_id if isinstance(model_id, str) else None)
+        for k, v in kwargs.items():
+            if v is not None or k not in options:
+                options[k] = v
+        model_spec, used_default = self._select_model_spec(request, options)
+        model_id: str | None = (
+            self._resolved_default_model
+            if used_default and self._resolved_default_model is not None
+            else (model_spec if isinstance(model_spec, str) else None)
+        )
+        limits = self._model_limits_for(model_id, allow_unpinned_static_pattern=True)
         if limits is None:
             return None
         context_window, default_output = limits
@@ -863,14 +922,14 @@ class ChatGPTProvider:
             ],
         )
 
-    def _live_discovered_models(self) -> tuple[str, ...] | None:
-        """Return fresh live model IDs from list_models() for the current account."""
+    def _live_discovered_models(self) -> tuple[ModelInfo, ...] | None:
+        """Return fresh live ModelInfos from list_models() for the current account."""
         if self._discovered_models is None:
             return None
-        at, account, model_ids = self._discovered_models
+        at, account, models = self._discovered_models
         if account != self._media_account() or time.monotonic() - at >= self._models_cache_ttl:
             return None
-        return model_ids
+        return models
 
     def _select_latest_model(self, model_ids: Sequence[str]) -> str | None:
         """Select the flagship-first 'latest' model from a sequence of model IDs."""
@@ -892,7 +951,7 @@ class ChatGPTProvider:
         """Describe family-tracking selectors locally, without auth or I/O."""
         live_models = self._live_discovered_models()
         if live_models is not None:
-            candidates: Sequence[str] = live_models
+            candidates: Sequence[str] = tuple(model.id for model in live_models)
             source = "live"
         elif self.auth_mode == plan_auth.MODE:
             # Never fabricate synthetic fallback models for ChatGPT plan mode
@@ -954,43 +1013,58 @@ class ChatGPTProvider:
         policy = self._model_filters if filters is None else ModelFilters.parse(filters)
         # A failed/empty fresh discovery must not leave old effort choices or
         # live family tracks masquerading as current account metadata.
+        self._discovery_generation += 1
+        discovery_gen = self._discovery_generation
         self._reasoning_catalog = None
         self._discovered_models = None
         try:
             await self._ensure_valid_tokens(fresh_from_file=True)
+            auth_gen = self._auth_generation
             account = self._media_account()
+            tokens = self._tokens
             if self.auth_mode == plan_auth.MODE:
                 from .models import fetch_plan_models
 
                 entries = await fetch_plan_models(
-                    access_token=self._tokens["access_token"], strict=True
+                    access_token=tokens["access_token"], strict=True
                 )
             else:
                 entries = await fetch_models(
-                    access_token=self._tokens["access_token"],
-                    account_id=self._tokens["account_id"],
+                    access_token=tokens["access_token"],
+                    account_id=tokens["account_id"],
                     client_version=self.models_client_version,
                     strict=True,
                 )
             models = to_model_infos(
                 entries, include_speed_variants=False, strict=True, image_models=self._image_models,
             )
-            self._remember_media_catalog(models)
-            observed_at = time.monotonic()
-            self._discovered_models = (
-                observed_at,
-                account,
-                tuple(model.id for model in models),
+            discovered_models = to_model_infos(
+                entries,
+                include_speed_variants=self.auth_mode != plan_auth.MODE,
+                strict=True,
+                image_models=self._image_models,
             )
-            self._reasoning_catalog = (
-                observed_at,
-                account,
-                {
-                    entry["slug"]: tuple(efforts)
-                    for entry in entries
-                    if (efforts := reasoning_efforts(entry))
-                },
-            )
+            if (
+                self._discovery_generation == discovery_gen
+                and self._auth_generation == auth_gen
+                and self._media_account() == account
+            ):
+                observed_at = time.monotonic()
+                self._remember_media_catalog(models, observed_at=observed_at, account=account)
+                self._discovered_models = (
+                    observed_at,
+                    account,
+                    tuple(discovered_models),
+                )
+                self._reasoning_catalog = (
+                    observed_at,
+                    account,
+                    {
+                        entry["slug"]: tuple(efforts)
+                        for entry in entries
+                        if (efforts := reasoning_efforts(entry))
+                    },
+                )
         except kernel_errors.LLMError:
             raise
         except httpx.TimeoutException:
@@ -1018,6 +1092,98 @@ class ChatGPTProvider:
         # metadata. Selectors never change inference configuration or caches.
         return [model for model in models if model.id in selected]
 
+    async def _get_catalog_outcome(
+        self,
+        *,
+        allow_unauthenticated_fallback: bool = False,
+        use_live_discovery: bool = False,
+    ) -> _CatalogOutcome:
+        """Fetch or read the catalog, preserving live-empty vs outage distinctions."""
+        if use_live_discovery:
+            live_models = self._live_discovered_models()
+            if live_models is not None:
+                if not live_models:
+                    return _CatalogOutcome(models=[], source="live_empty")
+                return _CatalogOutcome(models=list(live_models), source="live_discovery")
+
+        cached = self._usable_models_cache(require_fresh=True)
+        if cached is not None:
+            return _CatalogOutcome(models=cached[1], source="live_cache")
+
+        async with self._models_lock:
+            if use_live_discovery:
+                live_models = self._live_discovered_models()
+                if live_models is not None:
+                    if not live_models:
+                        return _CatalogOutcome(models=[], source="live_empty")
+                    return _CatalogOutcome(models=list(live_models), source="live_discovery")
+
+            cached = self._usable_models_cache(require_fresh=True)
+            if cached is not None:
+                return _CatalogOutcome(models=cached[1], source="live_cache")
+
+            try:
+                await self._ensure_valid_tokens()
+                generation = self._auth_generation
+                account = self._media_account()
+                tokens = self._tokens
+                if self.auth_mode == plan_auth.MODE:
+                    from .models import fetch_plan_models
+
+                    entries = await fetch_plan_models(
+                        access_token=tokens["access_token"]
+                    )
+                else:
+                    entries = await fetch_models(
+                        access_token=tokens["access_token"],
+                        account_id=tokens["account_id"],
+                    )
+                if not entries:
+                    return _CatalogOutcome(models=[], source="live_empty")
+                models = to_model_infos(entries, image_models=self._image_models)
+                if self._auth_generation == generation and self._media_account() == account:
+                    observed_at = time.monotonic()
+                    self._remember_media_catalog(
+                        models, observed_at=observed_at, account=account
+                    )
+                    self._models_cache = (observed_at, models)
+                    self._models_cache_account = (observed_at, account)
+                return _CatalogOutcome(models=models, source="live_fetch")
+            except kernel_errors.AuthenticationError:
+                if allow_unauthenticated_fallback and self.auth_mode != plan_auth.MODE:
+                    return _CatalogOutcome(
+                        models=to_model_infos(FALLBACK_MODELS),
+                        source="unauthenticated_fallback",
+                    )
+                raise
+            except Exception as exc:
+                if self.auth_mode == plan_auth.MODE:
+                    if isinstance(exc, httpx.TimeoutException):
+                        raise kernel_errors.LLMTimeoutError(
+                            "ChatGPT model catalog fetch timed out",
+                            provider=self.name,
+                            retryable=True,
+                        ) from None
+                    if isinstance(exc, httpx.TransportError):
+                        raise kernel_errors.ProviderUnavailableError(
+                            "ChatGPT model catalog connection failed",
+                            provider=self.name,
+                            retryable=True,
+                        ) from None
+                    # Account-specific availability must never be invented from
+                    # the legacy fallback catalog, including on network failure.
+                    raise
+                logger.warning(
+                    "Failed to fetch live model catalog, using fallback: %s", exc
+                )
+                logger.debug("Live model catalog fetch failure detail", exc_info=True)
+                # Do not cache the fallback — next call should retry.
+                return _CatalogOutcome(
+                    models=to_model_infos(FALLBACK_MODELS),
+                    source="outage_fallback",
+                    error=exc,
+                )
+
     async def _get_catalog(self) -> list[ModelInfo]:
         """Fetch and cache the live model catalog.
 
@@ -1033,163 +1199,48 @@ class ChatGPTProvider:
         Returns:
             List of :class:`~amplifier_core.ModelInfo` objects.
         """
-        now = time.monotonic()
-
-        # Fast path: return cached catalog if still within TTL.
-        if self._models_cache is not None:
-            cached_at, models = self._models_cache
-            if now - cached_at < self._models_cache_ttl:
-                return models
-
-        async with self._models_lock:
-            # Double-check under lock to avoid redundant fetches.
-            now = time.monotonic()
-            if self._models_cache is not None:
-                cached_at, models = self._models_cache
-                if now - cached_at < self._models_cache_ttl:
-                    return models
-
-            try:
-                await self._ensure_valid_tokens()
-                if self.auth_mode == plan_auth.MODE:
-                    from .models import fetch_plan_models
-
-                    entries = await fetch_plan_models(
-                        access_token=self._tokens["access_token"]
-                    )
-                else:
-                    entries = await fetch_models(
-                        access_token=self._tokens["access_token"],
-                        account_id=self._tokens["account_id"],
-                    )
-                if not entries:
-                    raise ValueError("Live model catalog returned 0 usable entries")
-                models = to_model_infos(entries, image_models=self._image_models)
-                self._remember_media_catalog(models)
-                self._models_cache = (time.monotonic(), models)
-                return models
-            except kernel_errors.AuthenticationError:
-                # Let this propagate untouched -- no fallback, no traceback,
-                # no stale model list masquerading as success. app-cli renders
-                # AuthenticationError cleanly (see auth_status()/login() above);
-                # swallowing it here (like the fallback path below does for
-                # other errors) used to be the headline onboarding defect.
-                raise
-            except Exception as exc:
-                if self.auth_mode == plan_auth.MODE:
-                    # Account-specific availability must never be invented from
-                    # the legacy fallback catalog, including on network failure.
-                    raise
-                # Non-auth failure (network blip, parse error, ...): keep the
-                # fallback catalog, but do not dump a full traceback at WARNING
-                # -- one line is enough for an operator; the traceback is still
-                # available at DEBUG for anyone actually investigating.
-                logger.warning(
-                    "Failed to fetch live model catalog, using fallback: %s", exc
-                )
-                logger.debug("Live model catalog fetch failure detail", exc_info=True)
-                # Do not cache the fallback — next call should retry.
-                return to_model_infos(FALLBACK_MODELS)
-
-    async def _resolve_default_model(self) -> str:
-        """Resolve ``self.default_model`` to a concrete model id.
-
-        ``self.default_model`` holds the CONFIGURED value verbatim (see
-        ``__init__``). When it is the ``"latest"`` sentinel or a glob pattern,
-        this method performs dynamic resolution; otherwise the configured value
-        is returned as-is (no network, no caching needed -- an explicit config
-        value is never ambiguous).
-
-        Resolution precedence for ``"latest"`` (evaluated in order):
-
-        1. Explicit non-sentinel, non-glob config value -- returned unchanged.
-        2. Live-catalog resolution: the first model in the live catalog
-           (:meth:`_get_catalog`, already ordered flagship-first -- see the
-           evidence note on :data:`~.models.FALLBACK_MODELS`) whose id is
-           not a speed/size variant (:func:`~.models.is_variant_model_id`).
-           The live ChatGPT models endpoint does not mark any entry as a
-           "default" -- this provider was verified against the raw payload
-           and no such field exists -- so flagship-first ordering is the
-           strongest available signal.
-        3. :data:`~.models.FALLBACK_MODELS`[0] -- used when unauthenticated
-           (no auth error is raised for this; auth errors belong to actual
-           requests, not to resolving what model name to use) or when the
-           live catalog is reachable but returns no non-variant entry.
-
-        Resolved LAZILY on first need from :meth:`complete`, then cached
-        on ``self._resolved_default_model``
-        for the provider instance's lifetime. Emits exactly one INFO log
-        line recording what "latest" resolved to and why.
-        """
-        if is_model_pattern(self.default_model):
-            resolved = await self._resolve_model_pattern(self.default_model)
-            self._resolved_default_model = resolved
-            return resolved
-
-        if self.default_model != LATEST_MODEL_SENTINEL:
-            return self.default_model
-
-        if self._resolved_default_model is not None:
-            return self._resolved_default_model
-
-        async with self._default_model_lock:
-            # Double-check under lock (mirrors _get_catalog's pattern).
-            if self._resolved_default_model is not None:
-                return self._resolved_default_model
-
-            try:
-                models = await self._get_catalog()
-                resolved = self._select_latest_model([m.id for m in models])
-                if resolved is None:
-                    resolved = models[0].id if models else FALLBACK_MODELS[0]["slug"]
-                reason = "live catalog"
-            except kernel_errors.AuthenticationError:
-                if self.auth_mode == plan_auth.MODE:
-                    raise
-                # Unauthenticated: fall back silently. Auth errors belong to
-                # actual requests (complete()/list_models()) -- resolving a
-                # model NAME should never fail just because no one is
-                # logged in yet.
-                resolved = FALLBACK_MODELS[0]["slug"]
-                reason = "unauthenticated -- using static fallback"
-
-            self._resolved_default_model = resolved
-            logger.info(
-                "[PROVIDER] default_model '%s' resolved to '%s' (%s)",
-                LATEST_MODEL_SENTINEL,
-                resolved,
-                reason,
+        outcome = await self._get_catalog_outcome(
+            allow_unauthenticated_fallback=False,
+            use_live_discovery=False,
+        )
+        if outcome.source == "live_empty":
+            if self.auth_mode == plan_auth.MODE:
+                raise ValueError("Live model catalog returned 0 usable entries")
+            logger.warning(
+                "Failed to fetch live model catalog, using fallback: %s",
+                "Live model catalog returned 0 usable entries",
             )
-            return resolved
+            return to_model_infos(FALLBACK_MODELS)
+        return outcome.models
 
-    async def _resolve_latest_sentinel(self) -> str:
-        """Resolve a per-request ``"latest"`` sentinel and pin it for the session."""
-        cached = self._resolved_model_patterns.get(LATEST_MODEL_SENTINEL)
-        if cached is not None:
-            return cached
+    async def _resolve_latest_model(self) -> str:
+        """Resolve ``"latest"`` lazily via live discovery/catalog and pin per session."""
+        pinned = self._pinned_latest()
+        if pinned is not None:
+            return pinned
 
         async with self._pattern_resolution_lock:
-            cached = self._resolved_model_patterns.get(LATEST_MODEL_SENTINEL)
-            if cached is not None:
-                return cached
+            pinned = self._pinned_latest()
+            if pinned is not None:
+                return pinned
 
-            live_models = self._live_discovered_models()
-            if live_models is not None:
-                resolved = self._select_latest_model(live_models)
-                reason = "live discovery"
-            else:
-                try:
-                    models = await self._get_catalog()
-                    resolved = self._select_latest_model([m.id for m in models])
-                    reason = "live catalog"
-                except kernel_errors.AuthenticationError:
-                    if self.auth_mode == plan_auth.MODE:
-                        raise
-                    resolved = FALLBACK_MODELS[0]["slug"]
-                    reason = "unauthenticated -- using static fallback"
+            generation = self._auth_generation
+            outcome = await self._get_catalog_outcome(
+                allow_unauthenticated_fallback=True,
+                use_live_discovery=True,
+            )
+            if outcome.source == "live_empty":
+                raise kernel_errors.InvalidRequestError(
+                    "Model 'latest' matched no available models.",
+                    provider=self.name,
+                    model=LATEST_MODEL_SENTINEL,
+                    status_code=400,
+                    retryable=False,
+                )
 
+            resolved = self._select_latest_model([m.id for m in outcome.models])
             if not resolved:
-                if self.auth_mode != plan_auth.MODE and live_models is None:
+                if outcome.source in {"outage_fallback", "unauthenticated_fallback"}:
                     resolved = FALLBACK_MODELS[0]["slug"]
                 else:
                     raise kernel_errors.InvalidRequestError(
@@ -1200,14 +1251,41 @@ class ChatGPTProvider:
                         retryable=False,
                     )
 
-            self._resolved_model_patterns[LATEST_MODEL_SENTINEL] = resolved
+            reason = {
+                "live_discovery": "live discovery",
+                "live_cache": "live catalog",
+                "live_fetch": "live catalog",
+                "unauthenticated_fallback": "unauthenticated -- using static fallback",
+                "outage_fallback": "catalog unavailable -- using temporary static fallback",
+            }[outcome.source]
+
+            if outcome.source != "outage_fallback" and self._auth_generation == generation:
+                self._resolved_model_patterns[LATEST_MODEL_SENTINEL] = resolved
+                if self.default_model == LATEST_MODEL_SENTINEL:
+                    self._resolved_default_model = resolved
             logger.info(
-                "[PROVIDER] model '%s' resolved to '%s' (%s)",
+                "[PROVIDER] %s '%s' resolved to '%s' (%s)",
+                "default_model" if self.default_model == LATEST_MODEL_SENTINEL else "model",
                 LATEST_MODEL_SENTINEL,
                 resolved,
                 reason,
             )
             return resolved
+
+    async def _resolve_default_model(self) -> str:
+        """Resolve ``self.default_model`` to a concrete model id.
+
+        ``self.default_model`` holds the CONFIGURED value verbatim (see
+        ``__init__``). When it is the ``"latest"`` sentinel or a glob pattern,
+        this method performs dynamic resolution via the shared resolvers;
+        otherwise the configured value is returned as-is (no network, no
+        caching needed -- an explicit config value is never ambiguous).
+        """
+        if is_model_pattern(self.default_model):
+            return await self._resolve_model_pattern(self.default_model)
+        if self.default_model != LATEST_MODEL_SENTINEL:
+            return self.default_model
+        return await self._resolve_latest_model()
 
     async def _resolve_model_pattern(self, pattern: str) -> str:
         """Resolve a glob model pattern lazily, pin per instance, and fail closed."""
@@ -1220,23 +1298,12 @@ class ChatGPTProvider:
             if cached is not None:
                 return cached
 
-            live_models = self._live_discovered_models()
-            if live_models is not None:
-                candidates: Sequence[str] = live_models
-                reason = "live discovery"
-            else:
-                try:
-                    models = await self._get_catalog()
-                    candidates = [m.id for m in models]
-                    reason = "live catalog"
-                except kernel_errors.AuthenticationError:
-                    if self.auth_mode == plan_auth.MODE:
-                        raise
-                    candidates = [entry["slug"] for entry in FALLBACK_MODELS]
-                    reason = "unauthenticated -- using static fallback"
-
-            resolved = resolve_model_pattern(pattern, candidates)
-            if not resolved:
+            generation = self._auth_generation
+            outcome = await self._get_catalog_outcome(
+                allow_unauthenticated_fallback=True,
+                use_live_discovery=True,
+            )
+            if outcome.source == "live_empty":
                 raise kernel_errors.InvalidRequestError(
                     f"Model pattern {pattern!r} matched no available models.",
                     provider=self.name,
@@ -1245,7 +1312,36 @@ class ChatGPTProvider:
                     retryable=False,
                 )
 
-            self._resolved_model_patterns[pattern] = resolved
+            candidates = [m.id for m in outcome.models]
+            resolved = resolve_model_pattern(pattern, candidates)
+            if not resolved:
+                if outcome.source == "outage_fallback":
+                    raise kernel_errors.ProviderUnavailableError(
+                        f"Unable to resolve model pattern {pattern!r} while live model catalog is unavailable.",
+                        provider=self.name,
+                        model=pattern,
+                        retryable=True,
+                    )
+                raise kernel_errors.InvalidRequestError(
+                    f"Model pattern {pattern!r} matched no available models.",
+                    provider=self.name,
+                    model=pattern,
+                    status_code=400,
+                    retryable=False,
+                )
+
+            reason = {
+                "live_discovery": "live discovery",
+                "live_cache": "live catalog",
+                "live_fetch": "live catalog",
+                "unauthenticated_fallback": "unauthenticated -- using static fallback",
+                "outage_fallback": "catalog unavailable -- using temporary static fallback",
+            }[outcome.source]
+
+            if outcome.source != "outage_fallback" and self._auth_generation == generation:
+                self._resolved_model_patterns[pattern] = resolved
+                if pattern == self.default_model:
+                    self._resolved_default_model = resolved
             logger.info(
                 "[PROVIDER] model pattern '%s' resolved to '%s' (%s)",
                 pattern,
@@ -1257,9 +1353,7 @@ class ChatGPTProvider:
     async def _resolve_model_spec(self, model_spec: str) -> str:
         """Resolve ``"latest"``, a glob pattern, or pass a concrete ID untouched."""
         if model_spec == LATEST_MODEL_SENTINEL:
-            if self.default_model == LATEST_MODEL_SENTINEL:
-                return await self._resolve_default_model()
-            return await self._resolve_latest_sentinel()
+            return await self._resolve_latest_model()
         if is_model_pattern(model_spec):
             return await self._resolve_model_pattern(model_spec)
         return model_spec
@@ -1355,9 +1449,13 @@ class ChatGPTProvider:
             )
         self._tokens = tokens
         self._tokens_injected = False
+        self._auth_generation += 1
+        self._discovery_generation += 1
         self._models_cache = None
+        self._models_cache_account = None
         self._discovered_models = None
         self._reasoning_catalog = None
+        self._media_catalog = None
         self._resolved_default_model = None
         self._resolved_model_patterns.clear()
         # Identity-only consent is a saved login, but not an inference-ready
@@ -1485,19 +1583,36 @@ class ChatGPTProvider:
             resolved_default = (
                 self._resolved_model_patterns.get(self.default_model)
                 or (
-                    resolve_model_pattern(self.default_model, live_models)
+                    resolve_model_pattern(
+                        self.default_model, [model.id for model in live_models]
+                    )
                     if live_models is not None
                     else None
                 )
             )
             if resolved_default in choices:
                 result[self.default_model] = list(choices[resolved_default])
+            elif (
+                isinstance(resolved_default, str)
+                and self.auth_mode != plan_auth.MODE
+                and resolved_default.endswith("-fast")
+                and (base := resolved_default.removesuffix("-fast")) in choices
+            ):
+                result[self.default_model] = list(choices[base])
         return result
 
-    def _remember_media_catalog(self, models: list[ModelInfo]) -> None:
-        self._media_catalog = (time.monotonic(), self._media_account(), {
-            row.id: "vision" in row.capabilities for row in models
-        })
+    def _remember_media_catalog(
+        self,
+        models: list[ModelInfo],
+        *,
+        observed_at: float | None = None,
+        account: tuple | None = None,
+    ) -> None:
+        self._media_catalog = (
+            time.monotonic() if observed_at is None else observed_at,
+            self._media_account() if account is None else account,
+            {row.id: "vision" in row.capabilities for row in models},
+        )
 
     def _accepts_images(self, model: str) -> bool:
         if self.auth_mode == CODEX_MODE:
@@ -1581,7 +1696,6 @@ class ChatGPTProvider:
         *,
         default_model: str | None = None,
         resolved_model: str | None = None,
-        resolved_extra_model: str | None = None,
     ) -> dict[str, Any]:
         """Build Responses API payload from an Amplifier ChatRequest.
 
@@ -1592,25 +1706,30 @@ class ChatGPTProvider:
         - Rejected params (max_output_tokens, temperature, truncation,
           parallel_tool_calls, include) are never included
         - ``-fast`` model suffix → strip suffix + ``service_tier: 'priority'``
-        - request.model overrides default_model
+        - extra_request_params["model"] > request.model > default_model
         - `default_model` param overrides self.default_model when given
           (used by complete() to pass the already-resolved "latest" model
           instead of the literal sentinel string)
-        - `resolved_model` overrides request.model when complete() resolved a
-          per-request glob pattern or "latest" sentinel without mutating request
+        - `resolved_model` passes the winning model already resolved by
+          complete() without mutating request or extra_request_params
         - Tools → {type, name, description, parameters} + tool_choice: 'auto';
           Codex mode adds an explicit strict (false unless the tool sets true)
         - ToolResultBlock → {type: function_call_output, call_id, output}
         - ToolCallBlock → {type: function_call, call_id, name, arguments}
         - Reasoning effort → {reasoning: {effort, summary: 'detailed'}}
         """
-        # Resolve model (caller-resolved model overrides request.model, which
-        # overrides default_model / self.default_model).
-        model: str = resolved_model or request.model or default_model or self.default_model
+        # Determine winning model once before normalization and validation.
+        extra_model = self.extra_request_params.get("model")
+        if resolved_model is not None:
+            model: str = resolved_model
+        elif isinstance(extra_model, str) and extra_model:
+            model = extra_model
+        else:
+            model = request.model or default_model or self.default_model
 
         # Handle -fast suffix → priority service tier
         service_tier: str | None = None
-        if self.auth_mode != plan_auth.MODE and model.endswith("-fast"):
+        if self.auth_mode != plan_auth.MODE and isinstance(model, str) and model.endswith("-fast"):
             model = model.removesuffix("-fast")
             service_tier = "priority"
 
@@ -1620,7 +1739,12 @@ class ChatGPTProvider:
         effort: str | None = request.reasoning_effort or self.reasoning_effort
 
         # Pre-flight: validate effort level for gpt-5.5-pro models
-        _validate_gpt_5_5_pro_effort(model, effort)
+        _validate_gpt_5_5_pro_effort(
+            model,
+            self.extra_request_params.get("reasoning")
+            if "reasoning" in self.extra_request_params
+            else effort,
+        )
 
         # Build input array and extract instructions from system/developer message
         instructions: str | None = None
@@ -1843,8 +1967,8 @@ class ChatGPTProvider:
                     retryable=False,
                 )
             payload.update(self.extra_request_params)
-            if resolved_extra_model is not None:
-                payload["model"] = resolved_extra_model
+            if isinstance(extra_model, str) and extra_model:
+                payload["model"] = model
 
         wire_model = payload.get("model")
         if isinstance(wire_model, str) and is_model_pattern(wire_model):
@@ -2174,6 +2298,23 @@ class ChatGPTProvider:
                 retryable=False,
             )
 
+    def _adopt_tokens(
+        self, tokens: dict[str, Any] | None, *, clear_inference_caches: bool
+    ) -> None:
+        previous_account = self._media_account() if self._tokens is not None else None
+        self._tokens = tokens
+        if previous_account is not None and self._media_account() != previous_account:
+            self._auth_generation += 1
+            self._discovery_generation += 1
+            if clear_inference_caches:
+                self._models_cache = None
+                self._models_cache_account = None
+                self._discovered_models = None
+                self._reasoning_catalog = None
+                self._media_catalog = None
+                self._resolved_default_model = None
+                self._resolved_model_patterns.clear()
+
     async def _ensure_valid_tokens(self, *, fresh_from_file: bool = False) -> None:
         """Guarantee ``self._tokens`` holds a valid, unexpired access token.
 
@@ -2196,7 +2337,7 @@ class ChatGPTProvider:
         """
         if self.auth_mode == plan_auth.MODE:
             try:
-                self._tokens = await plan_auth.ensure_tokens(self._token_file_path)
+                loaded = await plan_auth.ensure_tokens(self._token_file_path)
             except plan_auth.PlanAuthError as exc:
                 if exc.code == "temporarily_unavailable":
                     raise kernel_errors.ProviderUnavailableError(
@@ -2205,6 +2346,7 @@ class ChatGPTProvider:
                 raise kernel_errors.AuthenticationError(
                     str(exc), provider=self.name, retryable=False
                 ) from exc
+            self._adopt_tokens(loaded, clear_inference_caches=not fresh_from_file)
             return
         # Explicit strict credentials are an account pin, independent of any
         # unrelated file. Keep the legacy disk-mode gate for ordinary callers.
@@ -2224,14 +2366,15 @@ class ChatGPTProvider:
             # never refresh the previous account when this record is absent.
             snapshot = self._tokens if self._tokens_injected else disk_mode
             if is_token_valid(snapshot):
-                self._tokens = snapshot
+                self._adopt_tokens(snapshot, clear_inference_caches=False)
                 return
             if snapshot and snapshot.get("refresh_token"):
-                self._tokens = await refresh_tokens_strict(
+                refreshed = await refresh_tokens_strict(
                     snapshot,
                     path=self._token_file_path,
                     persist=not self._tokens_injected,
                 )
+                self._adopt_tokens(refreshed, clear_inference_caches=False)
                 return
             raise kernel_errors.AuthenticationError(
                 "No valid OAuth tokens in the configured credential file — "
@@ -2246,7 +2389,7 @@ class ChatGPTProvider:
         # 2. Fresh load from disk.
         disk_tokens = load_tokens(path=self._token_file_path)
         if is_token_valid(disk_tokens):
-            self._tokens = disk_tokens
+            self._adopt_tokens(disk_tokens, clear_inference_caches=True)
             return
 
         # 3. Refresh using in-memory refresh_token.
@@ -2255,7 +2398,7 @@ class ChatGPTProvider:
                 self._tokens["refresh_token"], path=self._token_file_path
             )
             if refreshed:
-                self._tokens = refreshed
+                self._adopt_tokens(refreshed, clear_inference_caches=True)
                 return
 
         # 4. Refresh using disk refresh_token (different from in-memory).
@@ -2264,7 +2407,7 @@ class ChatGPTProvider:
                 disk_tokens["refresh_token"], path=self._token_file_path
             )
             if refreshed:
-                self._tokens = refreshed
+                self._adopt_tokens(refreshed, clear_inference_caches=True)
                 return
 
         raise kernel_errors.AuthenticationError(
@@ -2297,59 +2440,49 @@ class ChatGPTProvider:
         # 1. Ensure valid OAuth tokens.
         await self._ensure_valid_tokens()
 
-        # 1b. Determine the requested model specifier and resolve "latest" or
-        # glob patterns lazily to a session-pinned concrete model id. Explicit
-        # concrete model IDs pass through untouched with zero extra network I/O.
+        # 1b. Determine the winning model specifier ONCE in precedence order
+        # (extra_request_params["model"] > request.model > kwargs["model"] /
+        # request_options["model"] > self.default_model) and resolve it before
+        # Codex -fast normalization, effort validation, and hook emission.
         raw_req_options = kwargs.get("request_options")
-        kw_model = kwargs.get("model") or (
-            raw_req_options.get("model")
-            if isinstance(raw_req_options, Mapping)
-            else None
+        options: dict[str, Any] = (
+            dict(raw_req_options) if isinstance(raw_req_options, Mapping) else {}
         )
-        if media_guard:
-            effective_default_model = await self._resolve_default_model()
-            media_guard()
-            options = {
-                **(raw_req_options or {}),
-                **{k: v for k, v in kwargs.items() if k != "request_options"},
-            }
-            effective_default_model = options.get("model") or effective_default_model
-            selected_model = request.model or effective_default_model
-        elif request.model:
-            effective_default_model = None
-            selected_model = request.model
-        elif isinstance(kw_model, str) and kw_model:
-            effective_default_model = kw_model
-            selected_model = kw_model
+        for k, v in kwargs.items():
+            if k != "request_options" and (v is not None or k not in options):
+                options[k] = v
+
+        winning_model_spec, used_default_model = self._select_model_spec(request, options)
+        if used_default_model:
+            resolved_model = await self._resolve_default_model()
         else:
-            effective_default_model = await self._resolve_default_model()
-            selected_model = effective_default_model
-
-        resolved_model = await self._resolve_model_spec(selected_model)
-
-        resolved_extra_model: str | None = None
-        extra_model = self.extra_request_params.get("model")
-        if isinstance(extra_model, str) and (
-            extra_model == LATEST_MODEL_SENTINEL or is_model_pattern(extra_model)
-        ):
-            resolved_extra_model = await self._resolve_model_spec(extra_model)
+            if (
+                media_guard
+                and self.default_model != LATEST_MODEL_SENTINEL
+                and not is_model_pattern(self.default_model)
+            ):
+                await self._resolve_default_model()
+            resolved_model = await self._resolve_model_spec(winning_model_spec)
+        if media_guard:
+            media_guard()
 
         # 2. Build request payload.
         payload = copy.deepcopy(
             self._build_payload(
                 request,
-                default_model=effective_default_model,
                 resolved_model=resolved_model,
-                resolved_extra_model=resolved_extra_model,
             )
         )
         if media_guard:
             media_guard()
 
-        # Resolve effective model name (mirrors _build_payload logic) for events.
-        model: str = resolved_model
-        if self.auth_mode != plan_auth.MODE and model.endswith("-fast"):
-            model = model.removesuffix("-fast")
+        # Use the normalized wire model so wire payload, service_tier, and
+        # llm:request / llm:response telemetry always agree.
+        model: str = (
+            payload["model"]
+            if isinstance(payload.get("model"), str)
+            else resolved_model
+        )
 
         known_images = image_values(payload)
         if known_images and not self._accepts_images(payload["model"]):
