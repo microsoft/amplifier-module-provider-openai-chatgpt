@@ -23,7 +23,10 @@ from amplifier_module_provider_openai_chatgpt._model_listing import (
     is_model_pattern,
     resolve_model_pattern,
 )
-from amplifier_module_provider_openai_chatgpt.models import FALLBACK_MODELS
+from amplifier_module_provider_openai_chatgpt.models import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    FALLBACK_MODELS,
+)
 from amplifier_module_provider_openai_chatgpt.provider import (
     CODEX_MODE,
     ChatGPTProvider,
@@ -1288,3 +1291,402 @@ class TestRuntimeResolutionAndPinning:
         await p.complete(req, request_options={"model": "gpt-6.1-sol"})
         assert sent_models == ["gpt-6.1-sol"]
         assert witness.validate.call_count >= 1
+
+
+class TestRound2ReviewRegressions:
+    """Surgical regression tests for PR #42 Round-2 review findings."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    @pytest.mark.parametrize("call_order", ["complete_then_list", "list_then_complete"])
+    async def test_official_shape_rows_omitting_max_output_tokens_retain_limits_both_orders(
+        self, monkeypatch, mode, call_order
+    ):
+        official_row = {
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3 Astra",
+            "visibility": "list",
+            "supported_in_api": True,
+            "context_window": 272_000,
+            # Official subscription /models rows omit max_output_tokens.
+            "supported_reasoning_levels": [
+                {"effort": "medium"},
+                {"effort": "high"},
+            ],
+        }
+        null_limit_row = {
+            "slug": "gpt-6.3-sol",
+            "display_name": "GPT-6.3 Sol",
+            "visibility": "list",
+            "supported_in_api": True,
+            "context_window": None,
+            "max_output_tokens": None,
+        }
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"models": [official_row, null_limit_row]}
+                )
+            body = json.loads(request.content)
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(mode, default_model="gpt-*-astra")
+        req = ChatRequest(messages=[Message(role="user", content="hi")])
+
+        if call_order == "complete_then_list":
+            await p.complete(req)
+            listed = await p.list_models()
+        else:
+            listed = await p.list_models()
+            await p.complete(req)
+
+        # Strict list_models() return value still reports unknown max_output_tokens as 0.
+        listed_by_id = {m.id: m for m in listed}
+        assert listed_by_id["gpt-6.3-astra"].context_window == 272_000
+        assert listed_by_id["gpt-6.3-astra"].max_output_tokens == 0
+        assert listed_by_id["gpt-6.3-sol"].context_window == 0
+        assert listed_by_id["gpt-6.3-sol"].max_output_tokens == 0
+
+        # Meanwhile _discovered_models uses non-strict conversion so get_info()
+        # and request_budget() retain valid planning limits in BOTH call orders.
+        info = p.get_info()
+        assert info.defaults["model"] == "gpt-6.3-astra"
+        assert info.defaults["context_window"] == 272_000
+        assert info.defaults["max_output_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+
+        budget = p.request_budget(req, context_estimate=100)
+        assert budget is not None
+        assert budget["context_window_tokens"] == 272_000
+        assert budget["max_output_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via_list_models", [False, True])
+    async def test_plan_mode_account_switch_clears_pins_for_glob_and_latest(
+        self, monkeypatch, via_list_models
+    ):
+        acct_a_tokens = {
+            "auth_mode": plan_auth.MODE,
+            "subject": "user-account-a",
+            "client_id": "client-shared",
+            "access_token": "plan-token-a",
+            "expires_at": "2999-01-01T00:00:00+00:00",
+        }
+        acct_b_tokens = {
+            "auth_mode": plan_auth.MODE,
+            "subject": "user-account-b",
+            "client_id": "client-shared",
+            "access_token": "plan-token-b",
+            "expires_at": "2999-01-01T00:00:00+00:00",
+        }
+        active_tokens = [acct_a_tokens]
+
+        async def ensure_plan_tokens(_path: str) -> dict:
+            return dict(active_tokens[0])
+
+        monkeypatch.setattr(plan_auth, "ensure_tokens", ensure_plan_tokens)
+
+        sent_models: list[tuple[str, str]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("authorization", "")
+            is_b = "plan-token-b" in auth
+            if request.method == "GET":
+                slug = "gpt-6.4-astra" if is_b else "gpt-6.3-astra"
+                return httpx.Response(200, json={"models": [_entry(slug)]})
+            body = json.loads(request.content)
+            sent_models.append(("B" if is_b else "A", body["model"]))
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(
+            plan_auth.MODE,
+            default_model="gpt-*-astra",
+            with_tokens=False,
+            stub_auth=False,
+        )
+
+        # Pin BOTH the default glob ("gpt-*-astra") and per-request "latest" on Account A.
+        await p.complete(ChatRequest(messages=[Message(role="user", content="a-glob")]))
+        await p.complete(
+            ChatRequest(messages=[Message(role="user", content="a-latest")], model="latest")
+        )
+        assert p._resolved_default_model == "gpt-6.3-astra"
+        assert p._resolved_model_patterns == {
+            "gpt-*-astra": "gpt-6.3-astra",
+            "latest": "gpt-6.3-astra",
+        }
+
+        # Switch credential file from Account A to Account B.
+        active_tokens[0] = acct_b_tokens
+
+        if via_list_models:
+            # First list_models() adopts Account B with clear_inference_caches=False;
+            # Account A's pins must still be cleared immediately.
+            listed = await p.list_models()
+            assert [m.id for m in listed] == ["gpt-6.4-astra"]
+            assert p._resolved_default_model is None
+            assert p._resolved_model_patterns == {}
+
+        # Account B resolves its own gpt-6.4-astra for BOTH glob and "latest".
+        await p.complete(ChatRequest(messages=[Message(role="user", content="b-glob")]))
+        await p.complete(
+            ChatRequest(messages=[Message(role="user", content="b-latest")], model="latest")
+        )
+
+        assert sent_models == [
+            ("A", "gpt-6.3-astra"),
+            ("A", "gpt-6.3-astra"),
+            ("B", "gpt-6.4-astra"),
+            ("B", "gpt-6.4-astra"),
+        ]
+        assert p._resolved_default_model == "gpt-6.4-astra"
+        assert p._resolved_model_patterns == {
+            "gpt-*-astra": "gpt-6.4-astra",
+            "latest": "gpt-6.4-astra",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [CODEX_MODE, plan_auth.MODE])
+    async def test_first_list_models_after_account_switch_publishes_tracks_and_efforts(
+        self, monkeypatch, mode
+    ):
+        def make_acct_tokens(tag: str) -> dict:
+            if mode == plan_auth.MODE:
+                return {
+                    "auth_mode": plan_auth.MODE,
+                    "subject": f"sub-{tag}",
+                    "client_id": "client-1",
+                    "access_token": f"token-{tag}",
+                    "expires_at": "2999-01-01T00:00:00+00:00",
+                }
+            return {
+                "auth_mode": CODEX_MODE,
+                "account_id": f"acct-{tag}",
+                "access_token": f"token-{tag}",
+                "refresh_token": f"refresh-{tag}",
+                "expires_at": "2999-01-01T00:00:00+00:00",
+            }
+
+        active_tokens = [make_acct_tokens("a")]
+        if mode == plan_auth.MODE:
+            monkeypatch.setattr(
+                plan_auth,
+                "ensure_tokens",
+                AsyncMock(side_effect=lambda _path: dict(active_tokens[0])),
+            )
+        else:
+            monkeypatch.setattr(
+                provider_module,
+                "load_tokens",
+                Mock(side_effect=lambda **_kw: dict(active_tokens[0])),
+            )
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("authorization", "")
+            if "token-b" in auth:
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            _entry(
+                                "gpt-6.4-astra",
+                                supported_reasoning_levels=[
+                                    {"effort": "medium"},
+                                    {"effort": "high"},
+                                ],
+                            )
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        _entry(
+                            "gpt-6.3-astra",
+                            supported_reasoning_levels=[{"effort": "low"}],
+                        )
+                    ]
+                },
+            )
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(
+            mode,
+            default_model="gpt-*-astra",
+            with_tokens=False,
+            stub_auth=False,
+        )
+
+        # Populate Account A discovery first.
+        first_a = await p.list_models()
+        assert [m.id for m in first_a] == ["gpt-6.3-astra"]
+        info_a = p.get_model_list_info()
+        tracks_a = {t["id"]: t for t in info_a["family_tracks"]}
+        assert tracks_a["gpt-*-astra"]["resolved_model"] == "gpt-6.3-astra"
+        assert tracks_a["gpt-*-astra"]["source"] == "live"
+        assert info_a["request_reasoning_efforts"]["gpt-6.3-astra"] == ["low"]
+
+        # Switch credential file to Account B and call list_models() ONCE.
+        active_tokens[0] = make_acct_tokens("b")
+        first_b = await p.list_models()
+        assert [m.id for m in first_b] == ["gpt-6.4-astra"]
+
+        # Very first list_models() after the switch must publish Account B's
+        # family_tracks and request_reasoning_efforts immediately.
+        info_b = p.get_model_list_info()
+        tracks_b = {t["id"]: t for t in info_b["family_tracks"]}
+        assert tracks_b["gpt-*-astra"]["resolved_model"] == "gpt-6.4-astra"
+        assert tracks_b["gpt-*-astra"]["source"] == "live"
+        assert tracks_b["latest"]["resolved_model"] == "gpt-6.4-astra"
+        assert tracks_b["latest"]["source"] == "live"
+        assert info_b["request_reasoning_efforts"] == {
+            "gpt-6.4-astra": ["medium", "high"],
+            "latest": ["medium", "high"],
+            "gpt-*-astra": ["medium", "high"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_stale_concurrent_account_a_list_models_still_discarded_after_account_b_switch(
+        self, monkeypatch
+    ):
+        acct_a = {
+            "auth_mode": CODEX_MODE,
+            "account_id": "acct-a",
+            "access_token": "token-a",
+            "refresh_token": "refresh-a",
+            "expires_at": "2999-01-01T00:00:00+00:00",
+        }
+        acct_b = {
+            "auth_mode": CODEX_MODE,
+            "account_id": "acct-b",
+            "access_token": "token-b",
+            "refresh_token": "refresh-b",
+            "expires_at": "2999-01-01T00:00:00+00:00",
+        }
+        active = [acct_a]
+        monkeypatch.setattr(
+            provider_module,
+            "load_tokens",
+            Mock(side_effect=lambda **_kw: dict(active[0])),
+        )
+
+        acct_a_started = asyncio.Event()
+        release_acct_a = asyncio.Event()
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("authorization", "")
+            if "token-a" in auth:
+                acct_a_started.set()
+                await release_acct_a.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            _entry(
+                                "gpt-6.3-astra",
+                                supported_reasoning_levels=[{"effort": "low"}],
+                            )
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        _entry(
+                            "gpt-6.4-astra",
+                            supported_reasoning_levels=[{"effort": "high"}],
+                        )
+                    ]
+                },
+            )
+
+        _install_transport(monkeypatch, handle)
+        p = _make_provider(
+            CODEX_MODE,
+            default_model="gpt-*-astra",
+            with_tokens=False,
+            stub_auth=False,
+        )
+
+        # Account A starts list_models() and blocks in-flight.
+        task_a = asyncio.create_task(p.list_models())
+        await acct_a_started.wait()
+
+        # Credential file switches to Account B and Account B completes list_models().
+        active[0] = acct_b
+        rows_b = await p.list_models()
+        assert [m.id for m in rows_b] == ["gpt-6.4-astra"]
+
+        # Stale Account A fetch finishes AFTER Account B published.
+        release_acct_a.set()
+        await task_a
+
+        # Account B's published metadata must remain intact, never clobbered by Account A.
+        info = p.get_model_list_info()
+        tracks = {t["id"]: t for t in info["family_tracks"]}
+        assert tracks["gpt-*-astra"]["resolved_model"] == "gpt-6.4-astra"
+        assert info["request_reasoning_efforts"] == {
+            "gpt-6.4-astra": ["high"],
+            "latest": ["high"],
+            "gpt-*-astra": ["high"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_custom_models_client_version_matches_between_direct_and_post_list_models(
+        self, monkeypatch
+    ):
+        observed_versions: list[str | None] = []
+        sent_models: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                ver = request.url.params.get("client_version")
+                observed_versions.append(ver)
+                slug = "gpt-6.4-astra" if ver == "9.9.9" else "gpt-6.2-astra"
+                return httpx.Response(200, json={"models": [_entry(slug)]})
+            body = json.loads(request.content)
+            sent_models.append(body["model"])
+            return httpx.Response(200, text=_sse_completed(body["model"]))
+
+        _install_transport(monkeypatch, handle)
+
+        # 1. Direct resolution via complete() (hits _get_catalog_outcome -> fetch_models).
+        p_direct = _make_provider(
+            CODEX_MODE,
+            default_model="gpt-*-astra",
+            extra_config={"models_client_version": "9.9.9"},
+        )
+        await p_direct.complete(ChatRequest(messages=[Message(role="user", content="direct-glob")]))
+        await p_direct.complete(
+            ChatRequest(messages=[Message(role="user", content="direct-latest")], model="latest")
+        )
+
+        # 2. Post-list_models() resolution (hits list_models -> fetch_models).
+        p_listed = _make_provider(
+            CODEX_MODE,
+            default_model="gpt-*-astra",
+            extra_config={"models_client_version": "9.9.9"},
+        )
+        listed = await p_listed.list_models()
+        await p_listed.complete(ChatRequest(messages=[Message(role="user", content="listed-glob")]))
+        await p_listed.complete(
+            ChatRequest(messages=[Message(role="user", content="listed-latest")], model="latest")
+        )
+
+        assert observed_versions == ["9.9.9", "9.9.9"]
+        assert [m.id for m in listed] == ["gpt-6.4-astra"]
+        assert sent_models == [
+            "gpt-6.4-astra",
+            "gpt-6.4-astra",
+            "gpt-6.4-astra",
+            "gpt-6.4-astra",
+        ]
+        assert p_direct._resolved_default_model == p_listed._resolved_default_model == "gpt-6.4-astra"
+        assert p_direct._resolved_model_patterns == p_listed._resolved_model_patterns == {
+            "gpt-*-astra": "gpt-6.4-astra",
+            "latest": "gpt-6.4-astra",
+        }

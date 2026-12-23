@@ -565,6 +565,9 @@ class ChatGPTProvider:
         # writes when login() or an account switch occurs concurrently.
         self._auth_generation: int = 0
         self._discovery_generation: int = 0
+        self._inference_account: tuple | None = (
+            self._media_account() if self._tokens is not None else None
+        )
 
         # "latest" and glob-pattern resolution caches: held for the provider
         # instance's lifetime so resolved tracks stay session-pinned (see
@@ -573,6 +576,7 @@ class ChatGPTProvider:
         self._resolved_default_model: str | None = None
         self._default_model_lock = asyncio.Lock()
         self._resolved_model_patterns: dict[str, str] = {}
+        self._resolved_pins_scope: tuple[int, tuple] | None = None
         self._pattern_resolution_lock = self._default_model_lock
 
         # No persistent client — httpx.AsyncClient is created per-request in complete().
@@ -1014,11 +1018,16 @@ class ChatGPTProvider:
         # A failed/empty fresh discovery must not leave old effort choices or
         # live family tracks masquerading as current account metadata.
         self._discovery_generation += 1
-        discovery_gen = self._discovery_generation
         self._reasoning_catalog = None
         self._discovered_models = None
         try:
             await self._ensure_valid_tokens(fresh_from_file=True)
+            # Capture a fresh discovery generation AFTER token adoption so an
+            # account switch inside _ensure_valid_tokens(fresh_from_file=True)
+            # invalidates any earlier concurrent fetch without causing this
+            # Account B discovery call to fail its own publication guard.
+            self._discovery_generation += 1
+            discovery_gen = self._discovery_generation
             auth_gen = self._auth_generation
             account = self._media_account()
             tokens = self._tokens
@@ -1041,7 +1050,7 @@ class ChatGPTProvider:
             discovered_models = to_model_infos(
                 entries,
                 include_speed_variants=self.auth_mode != plan_auth.MODE,
-                strict=True,
+                strict=False,
                 image_models=self._image_models,
             )
             if (
@@ -1137,6 +1146,7 @@ class ChatGPTProvider:
                     entries = await fetch_models(
                         access_token=tokens["access_token"],
                         account_id=tokens["account_id"],
+                        client_version=self.models_client_version,
                     )
                 if not entries:
                     return _CatalogOutcome(models=[], source="live_empty")
@@ -1263,6 +1273,7 @@ class ChatGPTProvider:
                 self._resolved_model_patterns[LATEST_MODEL_SENTINEL] = resolved
                 if self.default_model == LATEST_MODEL_SENTINEL:
                     self._resolved_default_model = resolved
+                self._resolved_pins_scope = (generation, self._media_account())
             logger.info(
                 "[PROVIDER] %s '%s' resolved to '%s' (%s)",
                 "default_model" if self.default_model == LATEST_MODEL_SENTINEL else "model",
@@ -1342,6 +1353,7 @@ class ChatGPTProvider:
                 self._resolved_model_patterns[pattern] = resolved
                 if pattern == self.default_model:
                     self._resolved_default_model = resolved
+                self._resolved_pins_scope = (generation, self._media_account())
             logger.info(
                 "[PROVIDER] model pattern '%s' resolved to '%s' (%s)",
                 pattern,
@@ -1451,6 +1463,7 @@ class ChatGPTProvider:
         self._tokens_injected = False
         self._auth_generation += 1
         self._discovery_generation += 1
+        self._inference_account = self._media_account() if self._tokens is not None else None
         self._models_cache = None
         self._models_cache_account = None
         self._discovered_models = None
@@ -1458,6 +1471,7 @@ class ChatGPTProvider:
         self._media_catalog = None
         self._resolved_default_model = None
         self._resolved_model_patterns.clear()
+        self._resolved_pins_scope = None
         # Identity-only consent is a saved login, but not an inference-ready
         # provider. Generic hosts must not announce it as a usable connection.
         return (
@@ -2303,17 +2317,48 @@ class ChatGPTProvider:
     ) -> None:
         previous_account = self._media_account() if self._tokens is not None else None
         self._tokens = tokens
-        if previous_account is not None and self._media_account() != previous_account:
+        current_account = self._media_account() if self._tokens is not None else None
+        account_changed = (
+            previous_account is not None and current_account != previous_account
+        )
+        if account_changed:
             self._auth_generation += 1
             self._discovery_generation += 1
-            if clear_inference_caches:
+            self._resolved_model_patterns.clear()
+        if self._resolved_pins_scope is not None and (
+            account_changed or self._resolved_pins_scope[1] != current_account
+        ):
+            self._resolved_default_model = None
+            self._resolved_model_patterns.clear()
+            self._resolved_pins_scope = None
+        if clear_inference_caches:
+            inference_changed = (
+                self._inference_account is not None
+                and current_account != self._inference_account
+            )
+            if account_changed or inference_changed:
                 self._models_cache = None
                 self._models_cache_account = None
-                self._discovered_models = None
-                self._reasoning_catalog = None
-                self._media_catalog = None
                 self._resolved_default_model = None
                 self._resolved_model_patterns.clear()
+                self._resolved_pins_scope = None
+                if (
+                    self._discovered_models is not None
+                    and self._discovered_models[1] != current_account
+                ):
+                    self._discovered_models = None
+                if (
+                    self._reasoning_catalog is not None
+                    and self._reasoning_catalog[1] != current_account
+                ):
+                    self._reasoning_catalog = None
+                if (
+                    self._media_catalog is not None
+                    and self._media_catalog[1] != current_account
+                ):
+                    self._media_catalog = None
+            if current_account is not None:
+                self._inference_account = current_account
 
     async def _ensure_valid_tokens(self, *, fresh_from_file: bool = False) -> None:
         """Guarantee ``self._tokens`` holds a valid, unexpired access token.
@@ -2384,6 +2429,7 @@ class ChatGPTProvider:
             )
         # 1. In-memory tokens still valid.
         if is_token_valid(self._tokens):
+            self._adopt_tokens(self._tokens, clear_inference_caches=True)
             return
 
         # 2. Fresh load from disk.
