@@ -467,7 +467,6 @@ class ChatGPTProvider:
                 "ChatGPT credentials do not match the selected authentication mode"
             )
         _warn_unknown_config_keys(self._config)
-        self._use_default_recommendations = "model_filters" not in self._config
         self._model_filters = ModelFilters.parse(
             self._config.get("model_filters", {"include": ["gpt-6*"]})
         )
@@ -1003,8 +1002,8 @@ class ChatGPTProvider:
     ) -> list[ModelInfo]:
         """Fetch current account models without fallback, synthetic IDs, or caching.
 
-        None uses the immutable configured defaults (gpt-6* when unconfigured,
-        with known older recommendations superseded only by available bases).
+        None uses the immutable configured defaults (all account-returned gpt-6*
+        models when unconfigured).
         An explicit mapping replaces those defaults; {} disables all selectors.
         Both authentication modes have real catalogs. Empty successful catalogs
         stay empty; failures raise the existing kernel error types. Selection
@@ -1095,8 +1094,6 @@ class ChatGPTProvider:
                 retryable=False,
             ) from None
         selected = set(policy.select([model.id for model in models]))
-        if filters is None and self._use_default_recommendations:
-            selected -= superseded_recommendations([model.id for model in models])
         # Keep endpoint order (used by existing callers), byte-exact IDs and
         # metadata. Selectors never change inference configuration or caches.
         return [model for model in models if model.id in selected]

@@ -62,7 +62,7 @@ selection and additional tuning can be supplied by the host or configuration.
 | `retry_jitter` | bool | `true` | Apply Core's jitter to backoff. |
 | `models_cache_ttl` | float | `3600` | Inference-only catalog cache lifetime; canonical `list_models()` always fetches fresh |
 | `models_client_version` | str | `"99.99.99"` | Settings-only override for the model-catalog version-gating constant (see `models.py`'s `MODELS_CLIENT_VERSION` -- FRAGILE, relies on the ChatGPT backend treating any unknown high version as "give me everything") |
-| `model_filters` | mapping | `{"include": ["gpt-6*"]}` | Immutable selectors for `list_models()`. Unconfigured recommendations also apply account-backed known supersession below. Explicit configuration replaces that policy; it never restricts explicit inference. |
+| `model_filters` | mapping | `{"include": ["gpt-6*"]}` | Immutable selectors for `list_models()`. Unconfigured defaults list all account-returned `gpt-6*` versions. Explicit configuration replaces those defaults; it never restricts explicit inference. |
 | `use_streaming` | bool | `true` | Set `false` to force non-streaming completions |
 | `reasoning_effort` | str | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Lands as `reasoning.effort`; an explicit request value wins. `none` or unset means "don't inject -- let the model decide". Invalid values fail at mount. |
 | `priority` | int | `100` | Read by the orchestrator's provider-selection logic |
@@ -94,16 +94,11 @@ await provider.list_models(filters={"include": []})  # no recommendations
 patterns; exclusion wins. An explicit mapping **replaces**, not merges with,
 the configured defaults. `{}` also disables configured dated suppression.
 `hide_dated: true` hides a `YYYY-MM-DD` snapshot only when its matching undated
-alias is selected. It defaults to false for this provider. Built-in `gpt-6*`
-recommendations omit `gpt-6-astra` only when the eligible account catalog also
-returns `gpt-6.2-astra` or `gpt-6.3-astra`, and omit `gpt-6.2-astra` when it
-returns `gpt-6.3-astra`. They omit `gpt-6-sol` / `gpt-6.1-sol` only when it returns
-`gpt-6.2-sol`. The corresponding established `-fast` IDs follow their old base;
-a successor `-fast` ID alone does not supersede anything. No synthetic model is
-added. Without the successor base, the older recommendation remains.
-Terra 6.1, Luna 6, previews, dated snapshots and other families are unchanged.
-An explicit `model_filters` configuration or `filters` mapping replaces this
-built-in policy entirely, including when it specifies the same glob.
+alias is selected. It defaults to false for this provider. Default `gpt-6*`
+listing preserves all eligible `gpt-6*` versions returned by the account
+(including older releases such as `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6-sol`,
+and `gpt-6.1-sol` alongside newer releases such as `gpt-6.3-astra` and
+`gpt-6.2-sol`). No synthetic model is added.
 Remaining models keep endpoint order; this is not an intelligence ranking.
 IDs preserve their exact endpoint bytes.
 Endpoint visibility/API eligibility still applies; overrides do not invent
@@ -184,10 +179,14 @@ generations ship. Resolution precedence:
    flagship-first (confirmed by the payload's own per-entry numeric
    `priority` field). "latest" resolves to the first catalog entry whose id
    is not a speed/size variant (i.e. does not end in `-fast` or `-mini`),
-   skipping the known superseded bases described above only when their
-   successor base is available. Plan mode preserves literal account ordering,
-   with the same known supersession. The concrete result depends on the live
-   account catalog, not a public model list or numerical version parser.
+   skipping known superseded bases only when their eligible successor base is
+   available (`gpt-6-astra` when `gpt-6.2-astra` or `gpt-6.3-astra` is
+   available; `gpt-6.2-astra` when `gpt-6.3-astra` is available; `gpt-6-sol`
+   and `gpt-6.1-sol` when `gpt-6.2-sol` is available; `-fast` forms follow
+   their base, and a successor `-fast` ID alone does not supersede anything).
+   Plan mode preserves literal account ordering, with the same known
+   supersession. The concrete result depends on the live account catalog, not
+   a public model list or numerical version parser.
 3. **Static fallback** -- `FALLBACK_MODELS[0]` (`gpt-6.1-sol` in this refresh),
    used when unauthenticated or when the live catalog can't be reached. No
    authentication error is raised for this fallback -- auth errors surface

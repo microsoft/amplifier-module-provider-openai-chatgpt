@@ -93,9 +93,10 @@ def resolve_model_pattern(
     return max(matches, key=_pattern_match_rank)
 
 
-# Recommendation policy, not aliases or entitlement: only a literal eligible
-# successor base in this account's catalog supersedes these known older IDs.
-# Keep this explicit; previews, dated pins and other families are independent.
+# Policy for dynamic "latest" selection, not aliases or entitlement: only a
+# literal eligible successor base in this account's catalog supersedes these
+# known older IDs when resolving "latest". Keep this explicit; previews,
+# dated pins and other families are independent.
 _KNOWN_SUCCESSORS = {
     "gpt-6-astra": ("gpt-6.2-astra", "gpt-6.3-astra"),
     "gpt-6.2-astra": ("gpt-6.3-astra",),
@@ -105,7 +106,7 @@ _KNOWN_SUCCESSORS = {
 
 
 def superseded_recommendations(ids: list[str]) -> set[str]:
-    """IDs to omit from built-in recommendations/latest, never explicit pins.
+    """IDs skipped by dynamic ``"latest"`` selection, never explicit pins or listing.
 
     The established Codex -fast shorthand follows its base's supersession.
     A successor -fast ID alone is not evidence that its base is available.
